@@ -54,3 +54,18 @@ class FFTConfig(BaseModel):
 FineTuningType = Literal["lora", "full"]
 # Trainers by name. Any other trainer_backend is an image.
 TRAINER_BACKENDS = ("pytorch", "automodel")
+
+Dtype = Literal["float32", "bfloat16"]
+DTYPES: tuple[str, ...] = ("float32", "bfloat16")
+
+
+def check_master_dtype(fine_tuning_type: str, master_dtype: str) -> None:
+  """Raise ValueError unless master_dtype is supported for fine_tuning_type.
+  LoRA adapters already train in float32; full fine-tuning supports float32
+  master weights or bfloat16 (matching compute)."""
+  if master_dtype not in DTYPES:
+    raise ValueError(f"openrl.master_dtype must be one of {', '.join(DTYPES)}, got {master_dtype!r}")
+  if fine_tuning_type == "lora" and master_dtype != "float32":
+    raise ValueError(
+      f"openrl.master_dtype={master_dtype} is not supported with fine_tuning_type=lora (supported: float32): LoRA adapters train in float32"
+    )

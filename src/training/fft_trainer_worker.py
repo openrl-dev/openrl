@@ -15,11 +15,22 @@ logger = logging.getLogger(__name__)
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel
 
+from training.master_weights import MasterWeightAdamW
 from training.prefetch import prefetch
 from training.trainer_worker import BaseTrainerWorker, Datum
-from training.types import FFTConfig
+from training.types import DTYPES, FFTConfig
 
 ENABLE_GRADIENT_CHECKPOINTING = os.getenv("ENABLE_GRADIENT_CHECKPOINTING", "1") == "1"
+
+
+def master_dtype_from_env() -> str | None:
+  """Read OPEN_RL_MASTER_DTYPE; unset means keep weights in the model's compute dtype."""
+  value = os.getenv("OPEN_RL_MASTER_DTYPE", "").strip().lower()
+  if not value:
+    return None
+  if value not in DTYPES:
+    raise ValueError(f"OPEN_RL_MASTER_DTYPE must be one of {', '.join(DTYPES)}, got {value!r}")
+  return value
 
 
 def trainable_model_parameters(model: PreTrainedModel) -> list[torch.nn.Parameter]:
@@ -39,6 +50,7 @@ class FFTTrainingWorker(BaseTrainerWorker):
     self.base_model_name: str | None = None
     self.trainable_params: list[torch.nn.Parameter] = []
     self.optimizer: torch.optim.Optimizer | None = None
+    self.master_dtype_name: str | None = master_dtype_from_env()
     self.cpu_offload: bool = True
     self.weight_sync_cfg: WeightSyncConfig = WeightSyncConfig.from_env()
     self._is_offloaded: bool = False
@@ -90,6 +102,20 @@ class FFTTrainingWorker(BaseTrainerWorker):
     prefetch(base_model_name)
     self.model = AutoModelForCausalLM.from_pretrained(base_model_name, dtype=dtype, device_map=target_device)
     print("Successfully loaded full fine-tuning model.")
+
+  def new_optimizer(
+    self,
+    lr: float,
+    betas: tuple[float, float] = (0.9, 0.95),
+    eps: float = 1e-12,
+    weight_decay: float = 0.0,
+  ) -> torch.optim.Optimizer:
+    param_dtype = self.trainable_params[0].dtype if self.trainable_params else (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float32)
+    if self.master_dtype_name == "float32" and param_dtype != torch.float32:
+      print(f"Initializing MasterWeightAdamW (compute={param_dtype}, master=float32) with lr={lr}")
+      return MasterWeightAdamW(self.trainable_params, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, master_dtype=torch.float32)
+    print(f"Initializing AdamW optimizer for full fine-tuning model with lr={lr}")
+    return torch.optim.AdamW(self.trainable_params, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
 
   def create_model(self, base_model_name: str, model_id: str | None = None, config: FFTConfig | None = None) -> None:
     """Load the per-job model if needed, then prepare it for full fine-tuning."""
@@ -168,6 +194,7 @@ class FFTTrainingWorker(BaseTrainerWorker):
       "kind": "weights",
       "model_id": alias,
       "timestamp": time.time(),
+      **({"master_dtype": self.master_dtype_name} if self.master_dtype_name is not None else {}),
     }
     with open(os.path.join(save_path, "metadata.json"), "w") as f:
       json.dump(metadata, f)
@@ -212,6 +239,7 @@ class FFTTrainingWorker(BaseTrainerWorker):
       "has_optimizer": False,
       "model_id": model_id,
       "timestamp": time.time(),
+      **({"master_dtype": self.master_dtype_name} if self.master_dtype_name is not None else {}),
     }
     with open(os.path.join(state_path, "metadata.json"), "w") as f:
       json.dump(metadata, f)
@@ -338,7 +366,7 @@ class FFTTrainingWorker(BaseTrainerWorker):
     if restore_optimizer and metadata.get("has_optimizer"):
       optimizer_path = os.path.join(state_path, "optimizer.pt")
       if os.path.exists(optimizer_path):
-        self.optimizer = torch.optim.AdamW(self.trainable_params, lr=1e-4)
+        self.optimizer = self.new_optimizer(lr=1e-4)
         self.optimizer.load_state_dict(torch.load(optimizer_path, map_location=self.device))
         print(f"Restored optimizer state from {optimizer_path}")
 
@@ -367,15 +395,7 @@ class FFTTrainingWorker(BaseTrainerWorker):
       beta2 = adam_params.get("beta2", 0.95)
       eps = adam_params.get("eps", 1e-12)
       weight_decay = adam_params.get("weight_decay", 0.0)
-
-      print(f"Initializing AdamW optimizer for full fine-tuning model with lr={lr}")
-      self.optimizer = torch.optim.AdamW(
-        self.trainable_params,
-        lr=lr,
-        betas=(beta1, beta2),
-        eps=eps,
-        weight_decay=weight_decay,
-      )
+      self.optimizer = self.new_optimizer(lr=lr, betas=(beta1, beta2), eps=eps, weight_decay=weight_decay)
 
     learning_rate = adam_params.get("learning_rate")
     if learning_rate is not None:

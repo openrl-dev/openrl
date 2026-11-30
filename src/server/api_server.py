@@ -45,7 +45,7 @@ from server.vllm_options import split_stop
 from server.worker_manager import LocalWorkerManager, WorkerManager, create_worker_manager, default_metadata, owner_id, owner_of, runtime_of
 from training import commands
 from training.commands import Command
-from training.types import TRAINER_BACKENDS, Datum, FFTConfig, FineTuningType, LoraConfig
+from training.types import TRAINER_BACKENDS, Datum, Dtype, FFTConfig, FineTuningType, LoraConfig, check_master_dtype
 
 store = get_store()
 state = get_state_store()
@@ -290,6 +290,14 @@ class Settings(BaseModel):
   fine_tuning_type: FineTuningType | None = Field(
     default=None,
     description="lora unless set. A model restored from a checkpoint takes the checkpoint's type.",
+  )
+  master_dtype: Dtype | None = Field(
+    default=None,
+    description=(
+      "Storage precision for trained weights and their AdamW moments in full fine-tuning. "
+      "Set to float32 to maintain fp32 master copies and fp32 optimizer moments alongside bf16 compute weights; "
+      "unset (or bfloat16) keeps weights and moments in the compute dtype. LoRA adapters always train in float32."
+    ),
   )
   recipe: Literal["rl", "sft"] | None = Field(
     default=None,
@@ -569,6 +577,8 @@ async def _extract_and_persist_model_metadata(
   fine_tuning_type = settings.fine_tuning_type or checkpoint_kind or "lora"
   if fine_tuning_type == "full" and not is_fft_enabled():
     raise ValueError("Full Fine-Tuning (FFT) is disabled on this Open-RL API server instance")
+  if settings.master_dtype is not None:
+    check_master_dtype(fine_tuning_type, settings.master_dtype)
   fft_settings = {"weight_sync": settings.weight_sync, "fft_seed": settings.fft_seed, "fft_cpu_offload": settings.fft_cpu_offload}
   if fine_tuning_type != "full" and (given := [name for name, value in fft_settings.items() if value is not None]):
     raise ValueError(", ".join(f"{SETTINGS_PREFIX}{name}" for name in given) + " applies to fine_tuning_type=full only")
@@ -606,6 +616,7 @@ async def _extract_and_persist_model_metadata(
     trainer_backend=settings.trainer_backend,
     trainer_device_count=settings.trainer_device_count,
     trainer_cp=settings.trainer_cp,
+    master_dtype=settings.master_dtype,
     recipe=settings.recipe,
     client_log_id=settings.client_log_id,
   )

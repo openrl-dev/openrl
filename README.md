@@ -133,6 +133,7 @@ Detailed guides and runnable examples are structured under `docs/` and `examples
 - **Technical Documentation**:
   - [Architecture](docs/architecture.md)
   - [Tinker Client Compatibility](docs/tinker-client-compatibility.md)
+  - [FP32 Master Weights for Full Fine-Tuning](docs/fft-master-weights.md)
 - **Deployment**:
   - [Kubernetes Deployment Guide (GKE)](docs/setup/gke-setup.md)
 
