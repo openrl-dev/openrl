@@ -132,6 +132,7 @@ Detailed guides and runnable examples are structured under `docs/` and `examples
     - [Text-to-SQL RL Recipe](examples/text-to-sql/README.md)
 - **Technical Documentation**:
   - [Architecture](docs/architecture.md)
+  - [Off-Policy RL Corrections](docs/off-policy-rl.md)
   - [Tinker Client Compatibility](docs/tinker-client-compatibility.md)
 - **Deployment**:
   - [Kubernetes Deployment Guide (GKE)](docs/setup/gke-setup.md)

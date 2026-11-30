@@ -36,6 +36,30 @@ def chunk_target_logprobs(head: torch.nn.Module, softcap: float | None, hidden: 
   return logits.gather(dim=-1, index=target_token_ids.unsqueeze(-1)).squeeze(-1) - torch.logsumexp(logits, dim=-1)
 
 
+def chunk_target_and_topk_logprobs(
+  head: torch.nn.Module,
+  softcap: float | None,
+  hidden: torch.Tensor,
+  target_token_ids: torch.Tensor,
+  top_p: float,
+  temperature: float,
+  topk_token_ids: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Chunked target and optional top-K logprobs with fp32 top-p replay."""
+  logits = head(hidden)
+  if softcap is not None:
+    logits = torch.tanh(logits / softcap) * softcap
+  logits = logits.float()
+  if top_p < 1.0 or temperature != 1.0:
+    logits = losses.apply_top_p(logits, top_p=top_p, temperature=temperature)
+  log_probs = torch.nn.functional.log_softmax(logits, dim=-1)
+  target_lp = log_probs.gather(dim=-1, index=target_token_ids.unsqueeze(-1)).squeeze(-1)
+  if topk_token_ids is None:
+    return target_lp, hidden.new_empty((0,))
+  topk_lp = log_probs.gather(dim=-1, index=topk_token_ids)
+  return target_lp, topk_lp
+
+
 class BaseTrainerWorker:
   # Whether backward runs collectives that every data-parallel rank must join
   # (FSDP). Such backends need equal pass counts across ranks.
@@ -136,6 +160,8 @@ class BaseTrainerWorker:
       filler = local_data[0] if local_data else data[0]
       local_batches.extend([[(FILLER_DATUM_INDEX, filler)]] * filler_passes)
 
+    off_policy_cfg = losses.parse_off_policy_config(loss_config) if loss_fn in ("importance_sampling", "ppo") else losses.OffPolicyConfig()
+
     total_loss = 0.0
     for batch in local_batches:
       batch_positions = [idx for idx, _ in batch]
@@ -145,7 +171,25 @@ class BaseTrainerWorker:
 
       input_ids, attention_mask, input_lengths = self.pad_model_inputs(batch_data)
       target_token_ids, weights, lengths = self.pad_targets_and_weights(batch_data, input_lengths)
-      target_logprobs = self.compute_target_logprobs(model, input_ids, attention_mask, target_token_ids)
+
+      topk_token_ids: torch.Tensor | None = None
+      sampler_topk_logprobs: torch.Tensor | None = None
+      trainer_topk_logprobs: torch.Tensor | None = None
+      if off_policy_cfg.score_centering:
+        topk_token_ids, sampler_topk_logprobs = self.pad_topk_inputs(batch_data, lengths, weights)
+
+      if off_policy_cfg.uses_logit_replay or off_policy_cfg.score_centering:
+        target_logprobs, trainer_topk_logprobs = self.compute_target_and_topk_logprobs(
+          model,
+          input_ids,
+          attention_mask,
+          target_token_ids,
+          top_p=off_policy_cfg.top_p,
+          temperature=off_policy_cfg.temperature,
+          topk_token_ids=topk_token_ids,
+        )
+      else:
+        target_logprobs = self.compute_target_logprobs(model, input_ids, attention_mask, target_token_ids)
 
       match loss_fn:
         case "cross_entropy":
@@ -158,6 +202,9 @@ class BaseTrainerWorker:
             weights,
             old_logprobs,
             advantages,
+            loss_config,
+            trainer_topk_logprobs=trainer_topk_logprobs,
+            sampler_topk_logprobs=sampler_topk_logprobs,
           )
         case "ppo":
           old_logprobs = self.pad_sequences([datum.loss_fn_inputs["logprobs"].data for datum in batch_data], lengths, torch.float32)
@@ -168,6 +215,8 @@ class BaseTrainerWorker:
             old_logprobs,
             advantages,
             loss_config,
+            trainer_topk_logprobs=trainer_topk_logprobs,
+            sampler_topk_logprobs=sampler_topk_logprobs,
           )
         case _:
           raise NotImplementedError(f"Loss {loss_fn} not supported")
@@ -233,7 +282,7 @@ class BaseTrainerWorker:
     while it trains, and its partner's memory is released by then. Memory the
     caching allocator holds but does not use counts as free.
     """
-    if self.device.type != "cuda":
+    if self.device.type != "cuda" or not hasattr(model, "config"):
       return self.AUTO_TOKEN_BUDGET_CEILING
     text_config = model.config.get_text_config()
     token_bytes = text_config.num_hidden_layers * text_config.hidden_size * model.dtype.itemsize * self.ACTIVATION_BYTES_FACTOR
@@ -327,6 +376,72 @@ class BaseTrainerWorker:
 
     return target_token_ids, weights, lengths
 
+  def pad_topk_inputs(
+    self,
+    data: list[Datum],
+    lengths: list[int],
+    weights: torch.Tensor,
+    width: int | None = None,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return padded top-K token IDs and sampler logprobs with shape ``[batch, width, K]``."""
+    batch_size = len(data)
+    max_len = width or max(lengths)
+    parsed_rows: list[tuple[list[int], list[float], int, int]] = []
+    max_k = 0
+
+    for row, datum in enumerate(data):
+      if "topk_token_ids" not in datum.loss_fn_inputs or "topk_logprobs" not in datum.loss_fn_inputs:
+        raise ValueError("loss_fn_config['score_centering'] requires 'topk_token_ids' and 'topk_logprobs' in datum.loss_fn_inputs")
+      ids_td = datum.loss_fn_inputs["topk_token_ids"]
+      lps_td = datum.loss_fn_inputs["topk_logprobs"]
+      if len(ids_td.data) != len(lps_td.data) or not ids_td.data:
+        raise ValueError("topk_token_ids and topk_logprobs must be non-empty and have matching element counts")
+
+      length = lengths[row]
+      if ids_td.shape and len(ids_td.shape) == 2:
+        t_rows, k = int(ids_td.shape[0]), int(ids_td.shape[1])
+      elif lps_td.shape and len(lps_td.shape) == 2:
+        t_rows, k = int(lps_td.shape[0]), int(lps_td.shape[1])
+      elif len(ids_td.data) % length == 0:
+        t_rows, k = length, len(ids_td.data) // length
+      else:
+        raise ValueError(
+          f"Cannot infer 2D [T, K] shape for topk_token_ids of length {len(ids_td.data)} (target length {length}); specify shape=[T, K]"
+        )
+
+      if k <= 0 or t_rows * k != len(ids_td.data):
+        raise ValueError(f"Invalid top-K shape [{t_rows}, {k}] for {len(ids_td.data)} elements")
+
+      parsed_rows.append(([max(0, int(v)) for v in ids_td.data], [float(v) for v in lps_td.data], t_rows, k))
+      max_k = max(max_k, k)
+
+    ids_host = [[[0] * max_k for _ in range(max_len)] for _ in range(batch_size)]
+    lps_host = [[[-99999.0] * max_k for _ in range(max_len)] for _ in range(batch_size)]
+
+    for row, (ids_flat, lps_flat, t_rows, k) in enumerate(parsed_rows):
+      length = lengths[row]
+      if t_rows >= length:
+        for t in range(length):
+          base = t * k
+          ids_host[row][t][:k] = ids_flat[base : base + k]
+          lps_host[row][t][:k] = lps_flat[base : base + k]
+      else:
+        prefix_len = length - t_rows
+        if torch.any(weights[row, :prefix_len] != 0):
+          raise ValueError(
+            f"topk_token_ids has {t_rows} rows for target length {length}, but the leading {prefix_len} positions have non-zero weights"
+          )
+        for idx in range(t_rows):
+          t = prefix_len + idx
+          base = idx * k
+          ids_host[row][t][:k] = ids_flat[base : base + k]
+          lps_host[row][t][:k] = lps_flat[base : base + k]
+
+    return (
+      torch.tensor(ids_host, dtype=torch.long).to(self.device),
+      torch.tensor(lps_host, dtype=torch.float32).to(self.device),
+    )
+
   def compute_target_logprobs(
     self,
     model: PreTrainedModel,
@@ -342,11 +457,15 @@ class BaseTrainerWorker:
     [tokens x vocab] logits are never held at once and loss memory scales with
     the chunk size instead of the batch.
     """
+    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    if head is None:
+      target_logprobs, _ = self._compute_full_logits_target_and_topk(model, input_ids, attention_mask, target_token_ids)
+      return target_logprobs
+
     batch_size, target_len = target_token_ids.shape
     outputs = model(input_ids, attention_mask=attention_mask, use_cache=False, logits_to_keep=1, output_hidden_states=True, return_dict=True)
     hidden = outputs.hidden_states[-1][:, :target_len].reshape(batch_size * target_len, -1)
     targets = target_token_ids.reshape(-1)
-    head = model.get_output_embeddings()
     # Gemma caps its logits after the output head; other models leave this unset.
     softcap = getattr(model.config.get_text_config(), "final_logit_softcapping", None)
     size = self.LOGPROB_CHUNK_TOKENS
@@ -356,6 +475,73 @@ class BaseTrainerWorker:
     ]
     return torch.cat(chunks).reshape(batch_size, target_len)
 
+  def _compute_full_logits_target_and_topk(
+    self,
+    model: PreTrainedModel,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    target_token_ids: torch.Tensor,
+    top_p: float = 1.0,
+    temperature: float = 1.0,
+    topk_token_ids: torch.Tensor | None = None,
+  ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    outputs = model(input_ids, attention_mask=attention_mask, use_cache=False, return_dict=True)
+    logits = outputs.logits[:, : target_token_ids.shape[1], :].float()
+    if top_p < 1.0 or temperature != 1.0:
+      logits = losses.apply_top_p(logits, top_p=top_p, temperature=temperature)
+    log_probs = torch.nn.functional.log_softmax(logits, dim=-1)
+    target_logprobs = log_probs.gather(dim=-1, index=target_token_ids.unsqueeze(-1)).squeeze(-1)
+    trainer_topk_logprobs = log_probs.gather(dim=-1, index=topk_token_ids) if topk_token_ids is not None else None
+    return target_logprobs, trainer_topk_logprobs
+
+  def compute_target_and_topk_logprobs(
+    self,
+    model: PreTrainedModel,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    target_token_ids: torch.Tensor,
+    top_p: float = 1.0,
+    temperature: float = 1.0,
+    topk_token_ids: torch.Tensor | None = None,
+  ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Return target logprobs ``[batch, seq_len]`` and optional top-K logprobs ``[batch, seq_len, K]``."""
+    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    if head is None:
+      return self._compute_full_logits_target_and_topk(
+        model, input_ids, attention_mask, target_token_ids, top_p=top_p, temperature=temperature, topk_token_ids=topk_token_ids
+      )
+
+    batch_size, target_len = target_token_ids.shape
+    outputs = model(input_ids, attention_mask=attention_mask, use_cache=False, logits_to_keep=1, output_hidden_states=True, return_dict=True)
+    hidden = outputs.hidden_states[-1][:, :target_len].reshape(batch_size * target_len, -1)
+    targets = target_token_ids.reshape(-1)
+    flat_topk = topk_token_ids.reshape(batch_size * target_len, -1) if topk_token_ids is not None else None
+    softcap = getattr(model.config.get_text_config(), "final_logit_softcapping", None)
+    size = self.LOGPROB_CHUNK_TOKENS
+
+    target_chunks: list[torch.Tensor] = []
+    topk_chunks: list[torch.Tensor] = []
+    for start in range(0, hidden.shape[0], size):
+      end = start + size
+      t_chunk, k_chunk = checkpoint(
+        chunk_target_and_topk_logprobs,
+        head,
+        softcap,
+        hidden[start:end],
+        targets[start:end],
+        top_p,
+        temperature,
+        flat_topk[start:end] if flat_topk is not None else None,
+        use_reentrant=False,
+      )
+      target_chunks.append(t_chunk)
+      if flat_topk is not None:
+        topk_chunks.append(k_chunk)
+
+    target_out = torch.cat(target_chunks).reshape(batch_size, target_len)
+    topk_out = torch.cat(topk_chunks).reshape(batch_size, target_len, -1) if flat_topk is not None else None
+    return target_out, topk_out
+
   def generate(
     self,
     model: PreTrainedModel,
@@ -364,6 +550,9 @@ class BaseTrainerWorker:
     num_samples: int = 1,
     temperature: float = 0.0,
     include_prompt_logprobs: bool = False,
+    top_p: float = 1.0,
+    top_k: int = -1,
+    topk_sample_logprobs: int = 0,
   ) -> dict[str, Any]:
     """Generate completions from model."""
     model.eval()
@@ -381,8 +570,8 @@ class BaseTrainerWorker:
         pad_token_id=self.tokenizer.pad_token_id or self.tokenizer.eos_token_id,
         do_sample=do_sample,
         temperature=temperature if do_sample else None,
-        top_p=None,
-        top_k=None,
+        top_p=top_p if (do_sample and 0.0 < top_p < 1.0) else None,
+        top_k=top_k if (do_sample and top_k > 0) else None,
         num_return_sequences=num_samples,
         output_scores=True,
         return_dict_in_generate=True,
@@ -394,14 +583,23 @@ class BaseTrainerWorker:
       generated_tokens = gen_sequences[len(prompt_tokens) :].cpu().tolist()
 
       logprobs = []
+      topk_logprobs: list[list[tuple[int, float]]] | None = [] if topk_sample_logprobs > 0 else None
       for token_step_idx in range(len(generated_tokens)):
         score_tensor = outputs.scores[token_step_idx]
         logprob_dist = torch.nn.functional.log_softmax(score_tensor[seq_idx], dim=-1)
         token_id = generated_tokens[token_step_idx]
         logprob = logprob_dist[token_id].item()
         logprobs.append(self.sanitize_float(logprob))
+        if topk_logprobs is not None:
+          k = min(int(topk_sample_logprobs), int(logprob_dist.shape[-1]))
+          vals, idxs = torch.topk(logprob_dist, k=k, dim=-1)
+          topk_logprobs.append([(int(tid), self.sanitize_float(float(lp))) for tid, lp in zip(idxs.cpu().tolist(), vals.cpu().tolist(), strict=True)])
 
-      sequences_out.append({"tokens": generated_tokens, "logprobs": logprobs, "stop_reason": "stop"})
+      seq_entry: dict[str, Any] = {"tokens": generated_tokens, "logprobs": logprobs, "stop_reason": "stop"}
+      if topk_logprobs is not None:
+        seq_entry["topk_logprobs"] = topk_logprobs
+        seq_entry["topk_k"] = int(topk_sample_logprobs)
+      sequences_out.append(seq_entry)
 
     result = {"sequences": sequences_out}
     if prompt_logprobs is not None:
