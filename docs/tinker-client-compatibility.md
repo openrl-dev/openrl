@@ -1,6 +1,6 @@
 # Tinker Client Compatibility
 
-Generated from `tinker==0.29.0` by
+Generated from `tinker==0.41.0` by
 `tests/tinker_client_compat.py`.
 
 The test discovers public Tinker client methods with `dir()` and `inspect`,
@@ -10,8 +10,8 @@ discovered method
 with small fixture arguments, and records whether the call succeeds before
 the probe timeout.
 
-- Supported methods: 48
-- Unsupported methods: 47
+- Supported methods: 45
+- Unsupported methods: 61
 
 ## Supported Methods
 
@@ -19,6 +19,7 @@ the probe timeout.
 
 - `get_sampler`
 - `get_sampler_async`
+- `get_server_capabilities`
 - `get_telemetry`
 
 ### SamplingClient
@@ -27,8 +28,8 @@ the probe timeout.
 - `compute_logprobs_async`
 - `get_base_model`
 - `get_base_model_async`
+- `get_sampler_handle`
 - `get_telemetry`
-- `get_tokenizer`
 - `on_queue_state_change`
 - `sample`
 - `sample_async`
@@ -62,10 +63,6 @@ the probe timeout.
 - `get_info_async`
 - `get_telemetry`
 - `get_tokenizer`
-- `load_state`
-- `load_state_async`
-- `load_state_with_optimizer`
-- `load_state_with_optimizer_async`
 - `optim_step`
 - `optim_step_async`
 - `save_state`
@@ -77,24 +74,36 @@ the probe timeout.
 
 ## Unsupported Methods
 
+### AdminClient
+
+- `get_audit_log`
+- `get_audit_log_async`
+- `get_billing_usage`
+- `get_billing_usage_async`
+- `get_current_checkpoint_storage_usage`
+- `get_current_checkpoint_storage_usage_async`
+- `get_telemetry`
+
 ### RestClient
 
 - `assign_session_project`
 - `assign_session_project_async`
+- `copy_weights`
+- `copy_weights_async`
 - `delete_checkpoint`
 - `delete_checkpoint_async`
 - `delete_checkpoint_from_tinker_path`
 - `delete_checkpoint_from_tinker_path_async`
 - `export_session_trace`
 - `export_session_trace_async`
+- `external_weights_upload_finish`
+- `external_weights_upload_start`
 - `get_audit_log`
 - `get_audit_log_async`
 - `get_billing_usage`
 - `get_billing_usage_async`
-- `get_checkpoint_archive_url`
-- `get_checkpoint_archive_url_async`
-- `get_checkpoint_archive_url_from_tinker_path`
-- `get_checkpoint_archive_url_from_tinker_path_async`
+- `get_current_checkpoint_storage_usage`
+- `get_current_checkpoint_storage_usage_async`
 - `get_external_weights_urls`
 - `get_external_weights_urls_async`
 - `get_session`
@@ -114,6 +123,8 @@ the probe timeout.
 - `list_user_checkpoints_async`
 - `publish_checkpoint_from_tinker_path`
 - `publish_checkpoint_from_tinker_path_async`
+- `search_checkpoints`
+- `search_sessions`
 - `set_checkpoint_ttl_from_tinker_path`
 - `set_checkpoint_ttl_from_tinker_path_async`
 - `unpublish_checkpoint_from_tinker_path`
@@ -123,11 +134,14 @@ the probe timeout.
 ### SamplingClient
 
 - `create`
+- `from_sampler_handle`
+- `get_tokenizer`
 
 ### ServiceClient
 
 - `close`
 - `copy_weights`
+- `create_custom_loss`
 
 ### TrainingClient
 

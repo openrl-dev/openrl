@@ -412,7 +412,7 @@ class TrainingRequestsProcessor:
         return {"path": result.get("path", command.state_path), "type": "state_saved", **self.save_metrics()}
       case commands.LoadWeights():
         await asyncio.to_thread(self.worker.load_from_state, command.model_id, command.state_path, command.restore_optimizer)
-        return {"path": command.state_path, "type": "weights_loaded"}
+        return {"path": command.state_path, "model_id": command.model_id, "type": "weights_loaded"}
       case commands.SaveWeightsForSampler():
         ref = command.path or command.sampling_session_id
         checkpoint = await asyncio.to_thread(self.worker.save_for_sampler, command.model_id, command.alias, ref)

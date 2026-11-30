@@ -368,6 +368,34 @@ class RestoreRoutingTest(ApiServerTest):
     self.assertEqual(response.status_code, 400)
     self.assertIn("does not match the lora checkpoint", response.json()["error"])
 
+  def test_load_weights_with_session_creates_model_from_state(self):
+    """Tinker SDK >= 0.40 creates a training client from a checkpoint via /api/v1/load_weights."""
+    with tempfile.TemporaryDirectory() as directory:
+      with open(os.path.join(directory, "metadata.json"), "w") as f:
+        json.dump({"base_model": "checkpoint-base"}, f)
+      with open(os.path.join(directory, "adapter_config.json"), "w") as f:
+        json.dump({"r": 8}, f)
+      session_id = self.post("create_session", {}).json()["session_id"]
+      response = self.post(
+        "load_weights",
+        {"session_id": session_id, "model_seq_id": 1, "path": directory, "optimizer": True},
+      )
+      self.assertEqual(response.status_code, 200)
+      expected_model_id = f"{session_id}:train:1"
+      metadata = json.loads(api_server.state.get_value_sync(f"open_rl:model_meta:{expected_model_id}"))
+      self.assertEqual(metadata["base_model"], "checkpoint-base")
+      self.assertEqual(metadata["fine_tuning_type"], "lora")
+      self.assertEqual(metadata["lora_config"]["rank"], 8)
+      queued = self.queued()
+      self.assertEqual(queued[0]["op"], "load_weights")
+      self.assertEqual(queued[0]["model_id"], expected_model_id)
+      self.assertTrue(queued[0]["payload"]["restore_optimizer"])
+
+  def test_optim_step_accepts_optim_params_alias(self):
+    response = self.post("optim_step", {"model_id": "m", "optim_params": {"learning_rate": 2e-4}})
+    self.assertEqual(response.status_code, 200)
+    self.assertEqual(self.queued()[0]["payload"]["adam_params"], {"learning_rate": 2e-4})
+
 
 class FineTuningSettingsTest(ApiServerTest):
   """Full fine-tuning and its options are openrl. settings, from TINKER_TAGS or user_metadata."""

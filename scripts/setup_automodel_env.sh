@@ -14,9 +14,9 @@
 #
 # The 0.6.0 release was verified on the 8xH200 box (CUDA 12.9, driver cu129)
 # with torch 2.11.0+cu129 / transformers 5.12.1 / fla 0.5.1 / tilelang 0.1.9.
-# The pin below is a main commit past 0.6.0 for its Datum/collate_datums and
-# merged PEFT export; it moves transformers to 5.15.1 and tilelang to 0.1.11,
-# and is not verified on the box yet.
+# The pin below tracks the v0.7.0 release (151 commits past the earlier main
+# pin), which moves transformers to 5.18.0; torch stays at 2.11.0+cu129 because
+# Astral's cu129 wheel index publishes causal-conv1d up to torch 2.11.
 #
 #   ./scripts/setup_automodel_env.sh              # builds ~/automodel/.venv
 #   AUTOMODEL_VENV=~/other ./scripts/setup_automodel_env.sh
@@ -27,8 +27,9 @@ export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 VENV="${AUTOMODEL_VENV:-$HOME/automodel/.venv}"
 V="$VENV/bin/python"
 TORCH_INDEX=https://download.pytorch.org/whl/cu129
-AUTOMODEL_SHA="${AUTOMODEL_SHA:-5811fc844e4d8ba112b60fc7b3c05f30532bbc15}"
-TRANSFORMERS="transformers==5.15.1"
+# v0.7.0 release
+AUTOMODEL_SHA="${AUTOMODEL_SHA:-48c88e16798246e8c7f1b9ea3974bfc488bd0849}"
+TRANSFORMERS="transformers==5.18.0"
 
 if [ ! -x "$V" ]; then
   uv venv --python 3.12 "$VENV"
@@ -50,9 +51,10 @@ uv pip install --python "$V" "nemo-automodel @ git+https://github.com/NVIDIA-NeM
   --index-url "$TORCH_INDEX" --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match
 
 # GDN kernels: fla for the delta rule (its ops.cp is what Automodel's GDN
-# context parallelism runs on), tilelang for the Hopper backward. tilelang
-# brings its own apache-tvm-ffi pin; 0.1.9 needed it held at 0.1.9 by hand.
-uv pip install --python "$V" "flash-linear-attention==0.5.1" "tilelang>=0.1.11" "torch==2.11.0" \
+# context parallelism runs on), tilelang for the Hopper backward. Hold
+# apache-tvm-ffi at 0.1.11 (matching Automodel v0.7.0's <=0.1.11 cap) and keep
+# transformers pinned so this step does not drift from the Automodel install.
+uv pip install --python "$V" "flash-linear-attention==0.6.0" "tilelang>=0.1.11" "apache-tvm-ffi==0.1.11" "torch==2.11.0" "$TRANSFORMERS" \
   --index-url "$TORCH_INDEX" --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match
 # PyPI has no causal-conv1d wheel for torch 2.11. Astral's GPU index builds one
 # per torch and CUDA version, so the pin carries both.

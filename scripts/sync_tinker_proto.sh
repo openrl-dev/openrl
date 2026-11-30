@@ -5,7 +5,7 @@
 # and its type stubs. This copies both into src/server/proto/ with a header
 # recording the SDK version they came from.
 #
-#   scripts/sync_tinker_proto.sh 0.29.0
+#   scripts/sync_tinker_proto.sh 0.41.0
 set -euo pipefail
 version="${1:?usage: $0 <tinker-version>}"
 dest="$(cd "$(dirname "$0")/.." && pwd)/src/server/proto"

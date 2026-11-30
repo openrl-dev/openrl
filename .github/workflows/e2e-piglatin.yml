@@ -36,9 +36,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 0.29.0 sends forward_backward as protobuf and reads results as
+        # 0.41.0 sends forward_backward as protobuf and reads results as
         # protobuf; 0.24.1 is the last SDK that speaks JSON both ways.
-        tinker: ["0.29.0", "0.24.1"]
+        tinker: ["0.41.0", "0.24.1"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

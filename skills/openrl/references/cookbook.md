@@ -35,7 +35,7 @@ what is true on OpenRL instead.
 | "Is Tinker down?": run the smoke test | `GET /api/v1/healthz`, then `get_server_capabilities` and read the `openrl` key. No status page; the platform owner has the API server log |
 | `Session heartbeat failed` means the SDK thread is blocked (GIL contention) | On a laptop it usually means the port-forward dropped. Check `healthz` through the client's URL first; if that is fine, follow the `debug` skill. The server releases the workers 120 s after the last heartbeat, see `lifecycle.md` |
 | a slow step is GIL contention, a service issue, or a large batch | On OpenRL the first step of a run waits for workers to start (minutes on a cold node) and LoRA jobs on one base model share a trainer. Read the model view (`connect.md`) before profiling the client |
-| the newest SDK | The repository's examples pin `tinker==0.29.0` and `tinker-cookbook[math-rl]==0.5.7`. Servers from v0.0.4 on speak the protobuf wire that SDKs >= 0.25 use. Methods the cookbook skills mention that are newer than the pin may not exist on your server; `docs/tinker-client-compatibility.md` in the repository is the generated list |
+| the newest SDK | The repository's examples pin `tinker==0.41.0` and `tinker-cookbook[math-rl]==0.7.1`. Servers from v0.0.4 on speak the protobuf wire that SDKs >= 0.25 use. Methods the cookbook skills mention that are newer than the pin may not exist on your server; `docs/tinker-client-compatibility.md` in the repository is the generated list |
 
 ## Supported Tinker surface
 

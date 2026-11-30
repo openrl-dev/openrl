@@ -85,9 +85,9 @@ def discover_methods() -> list[str]:
 
 def make_clients(base_url: str):
   service = tinker.ServiceClient(api_key="tml-dummy-key", base_url=base_url)
-  training_client = service.create_lora_training_client(base_model=compat_model_path(), rank=2, train_unembed=False)
+  training_client = wait_for_result(service.create_lora_training_client(base_model=compat_model_path(), rank=2, train_unembed=False))
   state_path = training_client.save_state(STATE_NAME).result(timeout=PROBE_TIMEOUT).path
-  sampling_client = training_client.save_weights_and_get_sampling_client(name=SAMPLING_ID)
+  sampling_client = wait_for_result(training_client.save_weights_and_get_sampling_client(name=SAMPLING_ID))
   return (
     service,
     state_path,
@@ -146,7 +146,7 @@ def method_call_args(method: Any, state_path: str) -> tuple[list[Any], dict[str,
         raise KeyError(name)
       continue
     if param.default is not inspect.Parameter.empty and (
-      name not in {"base_model", "model_path", "rank", "seed", "train_attn", "train_mlp", "train_unembed", "user_metadata"}
+      name not in {"adam_params", "base_model", "model_path", "rank", "seed", "train_attn", "train_mlp", "train_unembed", "user_metadata"}
       or (name == "model_path" and "base_model" in params)
     ):
       continue
@@ -212,6 +212,12 @@ def probe_server(methods: list[str]) -> dict[str, str]:
           statuses[method_id] = probe_method(clients, state_path, method_id)
         except Exception:
           statuses[method_id] = "unsupported"
+          # Tinker >= 0.40 poisons a TrainingClient after a failed request;
+          # replace it so one unsupported probe does not fail later methods.
+          if method_id.startswith("TrainingClient."):
+            clients["TrainingClient"] = wait_for_result(
+              service.create_lora_training_client(base_model=compat_model_path(), rank=2, train_unembed=False)
+            )
       return statuses
     finally:
       service.holder.close()

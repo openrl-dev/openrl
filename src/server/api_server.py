@@ -389,7 +389,10 @@ class RetrieveFutureRequest(BaseModel):
 
 
 class OptimStepRequest(ModelRequest):
-  adam_params: dict[str, Any] = {}
+  adam_params: dict[str, Any] = Field(
+    default_factory=dict,
+    validation_alias=AliasChoices("adam_params", "optim_params", "optimizer_params"),
+  )
 
 
 class SaveWeightsForSamplerRequest(ModelRequest):
@@ -404,9 +407,23 @@ class SaveWeightsRequest(ModelRequest):
   path: str | None = None
 
 
-class LoadWeightsRequest(ModelRequest):
+class LoadWeightsRequest(BaseModel):
+  # SDK >= 0.40 creates a training client from a checkpoint in one request by
+  # omitting model_id and sending session_id + model_seq_id instead.
+  session_id: str | None = None
+  model_seq_id: int | None = None
+  model_id: str | None = Field(default=None, validate_default=True)
+  base_model: str | None = None
+  user_metadata: dict[str, Any] | None = None
   path: str
   optimizer: bool = False
+
+  @field_validator("model_id", mode="after")
+  @classmethod
+  def require_model_or_session(cls, value: str | None, info: ValidationInfo) -> str | None:
+    if value is None and not (info.data.get("session_id") and info.data.get("model_seq_id") is not None):
+      raise ValueError("model_id is required unless session_id and model_seq_id are provided")
+    return value
 
 
 class WeightsInfoRequest(BaseModel):
@@ -548,6 +565,7 @@ async def _extract_and_persist_model_metadata(
   req: CreateModelRequest | CreateModelFromStateRequest,
   request: Request | None = None,
   checkpoint_kind: FineTuningType | None = None,
+  model_id: str | None = None,
 ) -> tuple[str, TrainingModelMetadata]:
   """Resolve the model's configuration from its openrl. settings and persist TrainingModelMetadata once.
   checkpoint_kind is the fine-tuning type of the checkpoint a restored model loads."""
@@ -593,7 +611,7 @@ async def _extract_and_persist_model_metadata(
     raise ValueError("openrl.trainer_device_count above 1 needs a server that launches workers as pods")
   if settings.trainer_device_count % settings.trainer_cp:
     raise ValueError(f"openrl.trainer_cp={settings.trainer_cp} must divide openrl.trainer_device_count={settings.trainer_device_count}")
-  model_id = str(uuid.uuid4())
+  model_id = model_id or str(uuid.uuid4())
   meta_obj = TrainingModelMetadata(
     base_model=base_model,
     created_at=time.time(),
@@ -1285,17 +1303,46 @@ async def save_weights(req: SaveWeightsRequest):
 
 
 @app.post("/api/v1/load_weights")
-async def load_weights(req: LoadWeightsRequest):
-  """TrainingClient.load_state() / load_state_with_optimizer()."""
-  model_id = req.model_id
+async def load_weights(req: LoadWeightsRequest, request: Request):
+  """TrainingClient.load_state() (pre-0.40 SDKs) and ServiceClient.create_training_client_from_state() (SDK >= 0.40)."""
   state_path = req.path
   if state_path.startswith("tinker://") and tinker_checkpoint_dir(state_path) is None:
     raise HTTPException(status_code=400, detail=f"{state_path} is not a tinker://<model>/weights/<name> path")
 
-  resolved_path = checkpoint_state_path(model_id, state_path)
-  req_id = await enqueue(
-    commands.LoadWeights(request_id=new_request_id(), model_id=model_id, state_path=resolved_path, restore_optimizer=req.optimizer)
-  )
+  if req.model_id is not None:
+    resolved_path = checkpoint_state_path(req.model_id, state_path)
+    req_id = await enqueue(
+      commands.LoadWeights(request_id=new_request_id(), model_id=req.model_id, state_path=resolved_path, restore_optimizer=req.optimizer)
+    )
+    return {"request_id": req_id}
+
+  # Tinker SDK >= 0.40 derives model_id = f"{session_id}:train:{model_seq_id}" client-side
+  # and creates the training client in one /api/v1/load_weights request.
+  model_id = f"{req.session_id}:train:{req.model_seq_id}"
+  resolved_path = tinker_checkpoint_dir(state_path)
+  if resolved_path is None:
+    resolved_path = state_path if os.path.isabs(state_path) else os.path.join(TMP_DIR, "checkpoints", state_path)
+  try:
+    checkpoint = await asyncio.to_thread(checkpoint_info, resolved_path)
+    kind = "lora" if checkpoint["is_lora"] else "full"
+    if req.base_model is not None and req.base_model != checkpoint["base_model"]:
+      raise ValueError("base_model does not match the checkpoint")
+    lora_config = LoraConfig(rank=checkpoint["lora_rank"]) if checkpoint.get("lora_rank") else LoraConfig()
+    create_req = CreateModelFromStateRequest(
+      state_path=state_path,
+      restore_optimizer=req.optimizer,
+      base_model=checkpoint["base_model"],
+      session_id=req.session_id,
+      user_metadata=req.user_metadata,
+      lora_config=lora_config,
+    )
+    model_id, meta = await _extract_and_persist_model_metadata(create_req, request, checkpoint_kind=kind, model_id=model_id)
+  except ValueError as exc:
+    raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+  await bind_session(req.session_id, model_id)
+  command = commands.LoadWeights(request_id=new_request_id(), model_id=model_id, state_path=resolved_path, restore_optimizer=req.optimizer)
+  req_id = await launch_worker_and_enqueue(command, start_sampler=meta.recipe == "rl") if worker_manager is not None else await enqueue(command)
   return {"request_id": req_id}
 
 

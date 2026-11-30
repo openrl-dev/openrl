@@ -270,10 +270,10 @@ diagnostics.
 `sandbox_substrate_endpoint` runs each episode in an
 [Agent Substrate](https://github.com/agent-substrate/substrate) environment
 through the `ate-env-api` service from
-[sandboxenv-rl](https://github.com/ai-on-gke/sandboxenv-rl). The cluster needs:
+[agent-substrate/env](https://github.com/agent-substrate/env). The cluster needs:
 
 - Substrate at or after `48f5744c`. The backend was verified with `v1.0.0-rc.1`.
-- `ate-env-api` deployed from sandboxenv-rl, with
+- `ate-env-api` deployed from `agent-substrate/env`, with
   `spiffe://cluster.local/ns/ate-env/sa/ate-env-api` in the router's ingress
   allow-list.
 - A base ActorTemplate registered with `ate-env manifest template`. On
