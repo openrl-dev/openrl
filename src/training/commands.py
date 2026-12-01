@@ -69,6 +69,7 @@ class Sample(Command):
   top_k: int = -1
   prompt_logprobs: bool = False
   topk_sample_logprobs: int = 0
+  topk_transport: Literal["inline", "redis"] = "inline"
 
 
 class SaveState(Command):

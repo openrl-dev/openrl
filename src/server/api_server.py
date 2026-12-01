@@ -442,6 +442,7 @@ class AsampleRequest(BaseModel):
   prompt_logprobs: bool = Field(default=False, validation_alias=AliasChoices("prompt_logprobs", "include_prompt_logprobs"))
   topk_sample_logprobs: int = Field(default=0, ge=0, le=1024)
   topk_prompt_logprobs: int = Field(default=0, ge=0, le=0)
+  topk_transport: Literal["inline", "redis"] | None = None
   model_id: str | None = None
   sampling_session_id: str | None = None
   seq_id: int | None = None
@@ -1506,6 +1507,12 @@ async def wait_until_visible(path: Path) -> bool:
   return True
 
 
+def _resolve_topk_transport(requested: Literal["inline", "redis"] | None) -> Literal["inline", "redis"]:
+  if requested is not None:
+    return requested
+  return "redis" if os.getenv("OPEN_RL_TOPK_TRANSPORT", "inline").lower() == "redis" else "inline"
+
+
 async def accept_pool_sample(req: AsampleRequest, prompt: list[int]) -> str:
   """Missing weights are a 400, never a fallback to other weights."""
   ref = sampling_ref(req.model_id or req.sampling_session_id or "")
@@ -1538,6 +1545,7 @@ async def accept_pool_sample(req: AsampleRequest, prompt: list[int]) -> str:
       "sampling_params": {"n": req.num_samples, **params.model_dump(exclude={"stop"}), "stop": stop or [], "stop_token_ids": stop_token_ids or []},
       "include_prompt_logprobs": req.prompt_logprobs,
       "topk_sample_logprobs": req.topk_sample_logprobs,
+      "topk_transport": _resolve_topk_transport(req.topk_transport),
     }
   )
 
@@ -1566,6 +1574,7 @@ async def asample(req: AsampleRequest):
         num_samples=num_samples,
         prompt_logprobs=req.prompt_logprobs,
         topk_sample_logprobs=req.topk_sample_logprobs,
+        topk_transport=_resolve_topk_transport(req.topk_transport),
       )
     )
     return {"request_id": req_id, "sample_sequence_ids": sample_sequence_ids(req_id, num_samples)}

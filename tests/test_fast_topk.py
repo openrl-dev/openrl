@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import asyncio
 import json
 import math
 import sys
@@ -12,18 +13,28 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import torch
+
 from server import api_server, proto_codec
 from server.proto import tinker_public_pb2 as pb
 from server.sampling_dispatcher import HttpSampler, to_result
 from server.sampling_store import (
   TOPK_MASK_LOGPROB,
+  SamplingStore,
   compact_sample_result,
   decode_topk_rows,
+  extract_topk_blobs_for_redis,
+  pack_topk_blob,
   pack_topk_rows,
+  put_local_topk_blob,
+  topk_cache_key,
   unpack_topk_b64,
+  unpack_topk_blob,
 )
 from server.vllm_sampler import Sampler, _pack_vllm_topk, _sort_step_topk
 from tests.test_vllm_sampler import fake_vllm
+from training.trainer_worker import BaseTrainerWorker
+from training.types import Datum
 
 
 def _legacy_extract_topk_rows(steps: list[Any], num_tokens: int, topk_k: int) -> list[list[tuple[int, float]]]:
@@ -459,6 +470,359 @@ class FastTopkBenchmarkTest(unittest.TestCase):
     )
     self.assertLess(new_wire_sec, old_wire_sec / 4.0)
     self.assertLess(new_total, old_total / 2.0)
+
+
+class _TinyLM(torch.nn.Module):
+  def __init__(self, vocab_size: int = 32, hidden_size: int = 16) -> None:
+    super().__init__()
+    self.embed = torch.nn.Embedding(vocab_size, hidden_size)
+    self.lm_head = torch.nn.Linear(hidden_size, vocab_size, bias=False)
+    self.config = SimpleNamespace(get_text_config=lambda: SimpleNamespace(final_logit_softcapping=None))
+
+  def get_output_embeddings(self) -> torch.nn.Module:
+    return self.lm_head
+
+  def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None, **kwargs: Any) -> SimpleNamespace:
+    h = self.embed(input_ids)
+    return SimpleNamespace(hidden_states=[h], logits=self.lm_head(h))
+
+
+class DirectRedisTopkBypassTest(unittest.TestCase):
+  def test_pack_unpack_topk_blob_roundtrip_and_corruption_guards(self) -> None:
+    packed = pack_topk_rows([[(3, -0.25), (7, -1.5)], [(1, -0.1), (9, -2.0)]], k=2)
+    ids_b, lps_b, k, length = unpack_topk_b64(packed)
+    blob = pack_topk_blob(ids_b, lps_b, k, length)
+    self.assertEqual(len(blob), 8 + 2 * 2 * 8)
+    ids_out, lps_out, k_out, len_out = unpack_topk_blob(blob)
+    self.assertEqual((ids_out, lps_out, k_out, len_out), (ids_b, lps_b, 2, 2))
+
+    # Empty blob is valid.
+    empty = pack_topk_blob(b"", b"", 4, 0)
+    self.assertEqual(unpack_topk_blob(empty), (b"", b"", 4, 0))
+
+    # Corrupt / truncated blobs raise ValueError.
+    with self.assertRaises(ValueError):
+      unpack_topk_blob(b"short")
+    with self.assertRaises(ValueError):
+      unpack_topk_blob(blob[:-4])
+
+  def test_extract_topk_blobs_for_redis_strips_payload_and_assigns_sequence_ids(self) -> None:
+    rows = [[(5, -0.2), (8, -1.1)], [(2, -0.4), (9, -1.9)]]
+    result = {
+      "type": "sample",
+      "sequences": [
+        {"tokens": [5, 2], "logprobs": [-0.2, -0.4], "stop_reason": "stop", **pack_topk_rows(rows, k=2)},
+        {"tokens": [8, 9], "logprobs": [-1.1, -1.9], "stop_reason": "length", "topk_logprobs": rows, "topk_k": 2},
+      ],
+    }
+    stripped, blobs = extract_topk_blobs_for_redis("req-123", result)
+    self.assertEqual([sid for sid, _ in blobs], ["req-123:0", "req-123:1"])
+    for idx, seq in enumerate(stripped["sequences"]):
+      self.assertEqual(seq["topk_sequence_id"], f"req-123:{idx}")
+      self.assertEqual(seq["topk_k"], 2)
+      self.assertEqual(seq["topk_length"], 2)
+      self.assertNotIn("topk_token_ids_b64", seq)
+      self.assertNotIn("topk_logprobs_b64", seq)
+      self.assertNotIn("topk_logprobs", seq)
+
+    # Protobuf encoding omits bulky topk_sampled_logprobs completely.
+    encoded = api_server._encode_sample_response_fast(stripped)
+    msg = pb.SampleResponse()
+    msg.ParseFromString(encoded)
+    self.assertEqual(len(msg.sequences), 2)
+    self.assertEqual(msg.sequences[0].topk_sampled_logprobs.length, 0)
+    self.assertEqual(msg.sequences[0].topk_sampled_logprobs.token_ids, b"")
+
+  def test_proto_codec_decodes_loss_fn_input_spans(self) -> None:
+    req = pb.ForwardBackwardRequest(model_id="m-1", seq_id=1, loss_fn="reinforce")
+    d = req.data.add()
+    chunk = d.model_input.add()
+    chunk.encoded_text.tokens = proto_codec._to_bytes(proto_codec._INT32, [1, 2, 3, 4])
+    d.loss_fn_inputs["target_tokens"].dtype = pb.DTYPE_INT64
+    d.loss_fn_inputs["target_tokens"].dense = proto_codec._to_bytes(proto_codec._INT64, [2, 3, 4, 5])
+    s0 = d.loss_fn_input_spans.add()
+    s0.prompt_tokens.sequence_id = "prompt-0"
+    s0.prompt_tokens.offset = 0
+    s0.prompt_tokens.length = 2
+    s1 = d.loss_fn_input_spans.add()
+    s1.sampled_tokens.sequence_id = "req-42:0"
+    s1.sampled_tokens.offset = 1
+    s1.sampled_tokens.length = 2
+
+    decoded = proto_codec.decode_forward_backward(req.SerializeToString())
+    datum_dict = decoded["forward_backward_input"]["data"][0]
+    self.assertEqual(
+      datum_dict["loss_fn_input_spans"],
+      [
+        {"type": "prompt_tokens", "sequence_id": "prompt-0", "offset": 0, "length": 2},
+        {"type": "sampled_tokens", "sequence_id": "req-42:0", "offset": 1, "length": 2},
+      ],
+    )
+    datum = Datum.model_validate(datum_dict)
+    self.assertEqual(datum.loss_fn_input_spans, datum_dict["loss_fn_input_spans"])
+
+  def test_sampling_store_set_result_writes_redis_topk_keys_atomically(self) -> None:
+    written_sets: list[tuple[str, bytes, int | None]] = []
+    written_futures: list[tuple[str, str]] = []
+
+    class FakePipe:
+      async def xrange(self, stream, start, end):
+        return [("1-0", {})]
+
+      def multi(self):
+        pass
+
+      def set(self, key, val, ex=None):
+        written_sets.append((key, val, ex))
+
+      def rpush(self, key, val):
+        written_futures.append((key, val))
+
+      def expire(self, key, ttl):
+        pass
+
+      def xdel(self, stream, entry_id):
+        pass
+
+    class FakeRedis:
+      async def transaction(self, fn, *keys, value_from_callable=False):
+        return await fn(FakePipe())
+
+    store = SamplingStore(FakeRedis())  # type: ignore[arg-type]
+    rows = [[(4, -0.3), (7, -1.2)], [(9, -0.5), (1, -2.0)]]
+    record = {"request_id": "req-77", "pool": "p1", "job": "j1", "entry_id": "1000-0", "topk_transport": "redis"}
+    result = {
+      "type": "sample",
+      "sequences": [{"tokens": [4, 9], "logprobs": [-0.3, -0.5], "stop_reason": "stop", **pack_topk_rows(rows, k=2)}],
+    }
+    saved = asyncio.run(store.set_result(record, result, started_at=1.0))
+    self.assertTrue(saved)
+    self.assertEqual(len(written_sets), 1)
+    self.assertEqual(written_sets[0][0], topk_cache_key("req-77:0"))
+    self.assertIsInstance(written_sets[0][1], bytes)
+    self.assertGreater(written_sets[0][2], 0)
+
+    future_payload = json.loads(written_futures[0][1])
+    seq0 = future_payload["sequences"][0]
+    self.assertEqual(seq0["topk_sequence_id"], "req-77:0")
+    self.assertNotIn("topk_token_ids_b64", seq0)
+    self.assertNotIn("topk_logprobs_b64", seq0)
+
+  def test_end_to_end_forward_backward_equivalence_sequence_id_and_spans(self) -> None:
+    torch.manual_seed(0)
+    worker = BaseTrainerWorker()
+    worker.device = torch.device("cpu")
+
+    # 2 sequences: prompt len = 2 (weight 0), completion len = 3 (weight 1), K = 4.
+    topk_rows_0 = [
+      [(3, -0.2), (5, -1.1), (8, -2.0), (11, -3.1)],
+      [(4, -0.3), (6, -1.3), (9, -2.2), (12, -3.4)],
+      [(7, -0.4), (2, -1.5), (10, -2.5), (13, -3.7)],
+    ]
+    topk_rows_1 = [
+      [(6, -0.15), (1, -1.4), (14, -2.1), (15, -3.0)],
+      [(8, -0.35), (2, -1.2), (16, -2.3), (17, -3.2)],
+      [(9, -0.55), (3, -1.6), (18, -2.6), (19, -3.5)],
+    ]
+    sample_res = {
+      "type": "sample",
+      "sequences": [
+        {"tokens": [3, 4, 7], "logprobs": [-0.2, -0.3, -0.4], "stop_reason": "stop", **pack_topk_rows(topk_rows_0, k=4)},
+        {"tokens": [6, 8, 9], "logprobs": [-0.15, -0.35, -0.55], "stop_reason": "stop", **pack_topk_rows(topk_rows_1, k=4)},
+      ],
+    }
+    _, blobs = extract_topk_blobs_for_redis("req-eq", sample_res)
+    blob_store = dict(blobs)
+
+    mget_calls: list[list[str]] = []
+
+    def fake_loader(seq_ids: list[str]) -> dict[str, bytes]:
+      mget_calls.append(list(seq_ids))
+      return {sid: blob_store[sid] for sid in seq_ids if sid in blob_store}
+
+    worker._topk_blob_loader = fake_loader
+
+    def make_base_inputs(target: list[int], lps: list[float], adv: list[float]) -> dict[str, Any]:
+      return {
+        "target_tokens": {"data": target},
+        "logprobs": {"data": lps},
+        "advantages": {"data": adv},
+        "weights": {"data": [0.0, 0.0, 1.0, 1.0, 1.0]},
+      }
+
+    inline_datums = [
+      Datum.model_validate(
+        {
+          "model_input": [1, 2, 3, 4, 7],
+          "loss_fn_inputs": {
+            **make_base_inputs([2, 3, 4, 7, 0], [0.0, 0.0, -0.2, -0.3, -0.4], [0.0, 0.0, 1.0, 1.0, 1.0]),
+            "topk_token_ids": {"data": [tid for row in topk_rows_0 for tid, _ in row], "shape": [3, 4]},
+            "topk_logprobs": {"data": [lp for row in topk_rows_0 for _, lp in row], "shape": [3, 4]},
+          },
+        }
+      ),
+      Datum.model_validate(
+        {
+          "model_input": [1, 5, 6, 8, 9],
+          "loss_fn_inputs": {
+            **make_base_inputs([5, 6, 8, 9, 0], [0.0, 0.0, -0.15, -0.35, -0.55], [0.0, 0.0, -1.0, -1.0, -1.0]),
+            "topk_token_ids": {"data": [tid for row in topk_rows_1 for tid, _ in row], "shape": [3, 4]},
+            "topk_logprobs": {"data": [lp for row in topk_rows_1 for _, lp in row], "shape": [3, 4]},
+          },
+        }
+      ),
+    ]
+    seq_id_datums = [
+      Datum.model_validate(
+        {
+          "model_input": [1, 2, 3, 4, 7],
+          "loss_fn_inputs": make_base_inputs([2, 3, 4, 7, 0], [0.0, 0.0, -0.2, -0.3, -0.4], [0.0, 0.0, 1.0, 1.0, 1.0]),
+          "topk_sequence_id": "req-eq:0",
+        }
+      ),
+      Datum.model_validate(
+        {
+          "model_input": [1, 5, 6, 8, 9],
+          "loss_fn_inputs": make_base_inputs([5, 6, 8, 9, 0], [0.0, 0.0, -0.15, -0.35, -0.55], [0.0, 0.0, -1.0, -1.0, -1.0]),
+          "topk_sequence_id": "req-eq:1",
+        }
+      ),
+    ]
+    span_datums = [
+      Datum.model_validate(
+        {
+          "model_input": [1, 2, 3, 4, 7],
+          "loss_fn_inputs": make_base_inputs([2, 3, 4, 7, 0], [0.0, 0.0, -0.2, -0.3, -0.4], [0.0, 0.0, 1.0, 1.0, 1.0]),
+          "loss_fn_input_spans": [
+            {"type": "prompt_tokens", "length": 2},
+            {"type": "sampled_tokens", "sequence_id": "req-eq:0", "offset": 0, "length": 3},
+          ],
+        }
+      ),
+      Datum.model_validate(
+        {
+          "model_input": [1, 5, 6, 8, 9],
+          "loss_fn_inputs": make_base_inputs([5, 6, 8, 9, 0], [0.0, 0.0, -0.15, -0.35, -0.55], [0.0, 0.0, -1.0, -1.0, -1.0]),
+          "loss_fn_input_spans": [
+            {"type": "prompt_tokens", "length": 2},
+            {"type": "sampled_tokens", "sequence_id": "req-eq:1", "offset": 0, "length": 3},
+          ],
+        }
+      ),
+    ]
+
+    for loss_fn, cfg in (
+      ("importance_sampling", {"score_centering": True, "mis_ratio_max": 2.0}),
+      ("reinforce", {"score_centering": True}),
+    ):
+      base_model = _TinyLM()
+      init_state = {k: v.clone() for k, v in base_model.state_dict().items()}
+
+      results = {}
+      grads = {}
+      mget_calls.clear()
+      for label, datums in (("inline", inline_datums), ("seq_id", seq_id_datums), ("spans", span_datums)):
+        model = _TinyLM()
+        model.load_state_dict(init_state)
+        out = worker.forward_backward(model, datums, loss_fn=loss_fn, loss_config=cfg)
+        results[label] = out["metrics"]["loss:sum"]
+        grads[label] = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+
+      # Exactly 1 batched MGET call for seq_id batch and 1 for spans batch.
+      self.assertEqual(len(mget_calls), 2)
+      self.assertEqual(mget_calls[0], ["req-eq:0", "req-eq:1"])
+      self.assertEqual(mget_calls[1], ["req-eq:0", "req-eq:1"])
+
+      for label in ("seq_id", "spans"):
+        self.assertAlmostEqual(results[label], results["inline"], places=6)
+        for name, ref_grad in grads["inline"].items():
+          self.assertTrue(torch.allclose(grads[label][name], ref_grad, atol=1e-6), f"{loss_fn}/{label}/{name} mismatch")
+
+  def test_topk_offset_local_cache_and_error_guards(self) -> None:
+    worker = BaseTrainerWorker()
+    worker.device = torch.device("cpu")
+    rows = [[(1, -0.1), (2, -0.5)], [(3, -0.2), (4, -0.6)], [(5, -0.3), (6, -0.7)]]
+    _, blobs = extract_topk_blobs_for_redis("req-off", {"type": "sample", "sequences": [pack_topk_rows(rows, k=2)]})
+    put_local_topk_blob("req-off:0", blobs[0][1])
+
+    # Offset=1 slices rows [1, 2] via local cache fallback (no REDIS_URL needed).
+    with patch.dict("os.environ", {"REDIS_URL": ""}):
+      datum = Datum.model_validate(
+        {
+          "model_input": [10, 11, 12],
+          "loss_fn_inputs": {"target_tokens": [11, 12, 13]},
+          "topk_sequence_id": "req-off:0",
+          "topk_offset": 1,
+        }
+      )
+      ids, lps = worker.pad_topk_inputs([datum], [3], torch.tensor([[0.0, 1.0, 1.0]]))
+      self.assertEqual(ids[0, 1].tolist(), [3, 4])
+      self.assertEqual(ids[0, 2].tolist(), [5, 6])
+      self.assertAlmostEqual(float(lps[0, 1, 0]), -0.2, places=5)
+
+      # Missing sequence_id raises a clear cache-miss ValueError.
+      missing = Datum.model_validate({"model_input": [1, 2], "loss_fn_inputs": {}, "topk_sequence_id": "req-missing:0"})
+      with self.assertRaisesRegex(ValueError, "Top-K cache miss"):
+        worker.pad_topk_inputs([missing], [2], torch.tensor([[1.0, 1.0]]))
+
+      # Uncovered weighted position in provenance spans raises ValueError.
+      uncovered = Datum.model_validate(
+        {
+          "model_input": [1, 2, 3],
+          "loss_fn_inputs": {},
+          "loss_fn_input_spans": [
+            {"type": "prompt_tokens", "length": 1},
+            {"type": "sampled_tokens", "sequence_id": "req-off:0", "offset": 0, "length": 2},
+          ],
+        }
+      )
+      with self.assertRaisesRegex(ValueError, "do not cover"):
+        worker.pad_topk_inputs([uncovered], [3], torch.tensor([[1.0, 1.0, 1.0]]))
+
+  def test_benchmark_redis_bypass_vs_inline_payload_and_pad_speed(self) -> None:
+    """Compare inline JSON+protobuf round-trip vs direct Redis sequence_id bypass on 512x250x32."""
+    seq_len, k = 250, 32
+    tokens = list(range(seq_len))
+    lps = [-0.5] * seq_len
+    packed_one = pack_topk_rows([[(j + 1, -0.1 * (j + 1)) for j in range(k)] for _ in range(seq_len)], k=k)
+    full_result = {
+      "type": "sample",
+      "sequences": [{"tokens": tokens, "logprobs": lps, "stop_reason": "stop", **packed_one} for _ in range(512)],
+    }
+
+    # Inline path: client receives 512 top-K sequences in JSON/protobuf.
+    inline_json_bytes = len(json.dumps(full_result))
+    inline_pb_bytes = len(api_server._encode_sample_response_fast(full_result))
+
+    # Direct Redis bypass path: strip top-K into binary blobs, client only gets sequence_ids.
+    t0 = time.perf_counter()
+    stripped, blobs = extract_topk_blobs_for_redis("bench-req", full_result)
+    t_extract = time.perf_counter() - t0
+    redis_json_bytes = len(json.dumps(stripped))
+    redis_pb_bytes = len(api_server._encode_sample_response_fast(stripped))
+
+    # Trainer pad_topk_inputs on 64 sequences (a realistic training microbatch) from Redis blobs.
+    worker = BaseTrainerWorker()
+    worker.device = torch.device("cpu")
+    blob_map = dict(blobs[:64])
+    worker._topk_blob_loader = lambda sids: {sid: blob_map[sid] for sid in sids}
+    redis_datums = [Datum.model_validate({"model_input": tokens, "loss_fn_inputs": {}, "topk_sequence_id": f"bench-req:{i}"}) for i in range(64)]
+    weights = torch.ones((64, seq_len), dtype=torch.float32)
+
+    t0 = time.perf_counter()
+    ids_t, lps_t = worker.pad_topk_inputs(redis_datums, [seq_len] * 64, weights)
+    t_pad_redis = time.perf_counter() - t0
+    self.assertEqual(tuple(ids_t.shape), (64, seq_len, k))
+    self.assertEqual(tuple(lps_t.shape), (64, seq_len, k))
+
+    print(
+      f"\n[bench redis-bypass 512x{seq_len}x{k}] "
+      f"client JSON: {inline_json_bytes / 1e6:.2f}MB -> {redis_json_bytes / 1e6:.2f}MB ({inline_json_bytes / redis_json_bytes:.1f}x smaller), "
+      f"client PB: {inline_pb_bytes / 1e6:.2f}MB -> {redis_pb_bytes / 1e6:.2f}MB ({inline_pb_bytes / redis_pb_bytes:.1f}x smaller), "
+      f"extract_512={t_extract:.3f}s, trainer_pad_64={t_pad_redis * 1000:.1f}ms"
+    )
+    self.assertLess(redis_json_bytes, inline_json_bytes / 20.0)
+    self.assertLess(redis_pb_bytes, inline_pb_bytes / 20.0)
 
 
 if __name__ == "__main__":

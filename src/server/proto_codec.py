@@ -114,6 +114,25 @@ def _decode_loss_config(msg: pb.ForwardBackwardRequest) -> dict[str, Any]:
   return dict(msg.loss_fn_config)
 
 
+def _decode_provenance_span(span: pb.ProvenanceSpan) -> dict[str, Any] | None:
+  kind = span.WhichOneof("span")
+  if kind == "sampled_tokens":
+    return {
+      "type": "sampled_tokens",
+      "sequence_id": span.sampled_tokens.sequence_id,
+      "offset": int(span.sampled_tokens.offset),
+      "length": int(span.sampled_tokens.length),
+    }
+  if kind == "prompt_tokens":
+    return {
+      "type": "prompt_tokens",
+      "sequence_id": span.prompt_tokens.sequence_id,
+      "offset": int(span.prompt_tokens.offset),
+      "length": int(span.prompt_tokens.length),
+    }
+  return None
+
+
 def decode_forward_backward(body: bytes) -> dict[str, Any]:
   """Decode a protobuf ``ForwardBackwardRequest`` into the JSON request shape.
 
@@ -128,12 +147,15 @@ def decode_forward_backward(body: bytes) -> dict[str, Any]:
 
   data = []
   for datum in msg.data:
-    data.append(
-      {
-        "model_input": {"chunks": [_decode_chunk(chunk) for chunk in datum.model_input]},
-        "loss_fn_inputs": {name: _decode_tensor(name, tensor) for name, tensor in datum.loss_fn_inputs.items()},
-      }
-    )
+    entry: dict[str, Any] = {
+      "model_input": {"chunks": [_decode_chunk(chunk) for chunk in datum.model_input]},
+      "loss_fn_inputs": {name: _decode_tensor(name, tensor) for name, tensor in datum.loss_fn_inputs.items()},
+    }
+    if datum.loss_fn_input_spans:
+      spans = [s for s in (_decode_provenance_span(sp) for sp in datum.loss_fn_input_spans) if s is not None]
+      if spans:
+        entry["loss_fn_input_spans"] = spans
+    data.append(entry)
   return {
     "model_id": msg.model_id,
     "seq_id": msg.seq_id,

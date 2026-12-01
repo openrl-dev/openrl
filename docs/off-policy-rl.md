@@ -2,7 +2,7 @@
 
 In disaggregated RL, even in zero-staleness (on-policy weight) setups, the trainer policy `pi_trainer` and the sampler policy `pi_sampler` can diverge due to **Training–Inference Mismatch (TIM)** (cross-precision training/sampling such as BF16 vs. FP8/INT8, cross-accelerator or inference-engine kernel differences, or nucleus truncation). The same corrections also apply if rollouts are stale. Left uncorrected, token-level probability ratios `rho_t = pi_trainer(y_t) / pi_sampler(y_t)` exhibit heavy tails and introduce gradient drift.
 
-OpenRL supports three composable TIM correction toggles through the standard `tinker==0.29.0` `loss_fn_config` dictionary on both `loss_fn="importance_sampling"` and `loss_fn="ppo"`:
+OpenRL supports three composable TIM correction toggles through the standard `tinker==0.29.0` `loss_fn_config` dictionary across `loss_fn="reinforce"`, `loss_fn="importance_sampling"`, and `loss_fn="ppo"`:
 
 1. **Masked Importance Sampling (MIS)**: rejects tokens whose probability ratio falls outside `[mis_rho_min, mis_rho_max]`.
 2. **Score Centering (SC)** ([Marek & Ryabinin, 2026, *Score Centering Stabilizes Off-policy Reinforcement Learning*](https://arxiv.org/abs/2609.20807)): estimates and subtracts the sampler-expected MIS-weighted score using per-position top-K sampler logprobs so a constant advantage does not accumulate policy drift.
@@ -16,11 +16,11 @@ OpenRL supports three composable TIM correction toggles through the standard `ti
 | --- | --- | --- | --- |
 | `mis_rho_min` | `float` (`>= 0`) | `None` | Lower bound for the detached MIS mask `1[mis_rho_min <= rho_t <= mis_rho_max]`. |
 | `mis_rho_max` | `float` (`> 0`) | `None` | Upper bound for the detached MIS mask. Must satisfy `mis_rho_min <= mis_rho_max` when both are set. |
-| `score_centering` | `0`/`1` or `float`/`str` | `0` | Enables Score Centering (`1`, `1.0`, or `"true"`). Requires `topk_token_ids` and `topk_logprobs` in each `Datum.loss_fn_inputs`. |
+| `score_centering` | `0`/`1` or `float`/`str` | `0` | Enables Score Centering (`1`, `1.0`, or `"true"`). Requires inline `topk_token_ids`/`topk_logprobs`, or `topk_sequence_id` / `loss_fn_input_spans` referencing Redis-cached top-K blobs. Supported on `reinforce` and `importance_sampling`. |
 | `top_p` | `float` in `(0.0, 1.0]` | `1.0` | Re-applies top-p nucleus truncation to trainer logits before `log_softmax`. |
 | `temperature` | `float` (`> 0`) | `1.0` | Scales trainer logits by `1 / temperature` before top-p truncation and `log_softmax`. |
 
-All keys are supported on both `loss_fn="importance_sampling"` and `loss_fn="ppo"` (where MIS and SC compose with PPO's `clip_range` and optional `kl_coeff`).
+`mis_rho_min`, `mis_rho_max`, `top_p`, and `temperature` are supported on `importance_sampling` and `ppo`; `score_centering` is supported on `reinforce` (unweighted) and `importance_sampling` (IS/MIS-weighted).
 
 ### Sampler Environment Variables
 
@@ -201,3 +201,11 @@ result = await training_client.forward_backward_async(
 ## Binary Top-K Wire Transport
 
 To avoid JSON and Python object overhead when transporting `topk_sample_logprobs` (for example, 512 sequences x 250 tokens x `K=32` = 4M entries per step), OpenRL packs top-K token IDs (`int32`) and logprobs (`float32`) directly into little-endian base64 buffers in the sampler (`vllm_sampler.py` / `sampling_dispatcher.py` / `sampling_store.py`). When the Tinker SDK polls `/api/v1/retrieve_future` with `Accept: application/x-protobuf`, the API server forwards the decoded binary buffers straight into `SampleResponse.sequences[].topk_sampled_logprobs` without per-token Python loops. Legacy JSON clients still receive expanded nested `topk_logprobs` lists automatically.
+
+### Direct Redis Top-K Bypass (`sequence_id`)
+
+To eliminate round-tripping top-K arrays through the client and API server altogether, set `topk_transport="redis"` on `/api/v1/asample` (or set `OPEN_RL_TOPK_TRANSPORT=redis` on the API server):
+
+1. The sampler writes each sequence's raw binary top-K blob (`<II` header + `int32` token IDs + `float32` logprobs) directly to Redis under `open_rl:topk:<request_id>:<index>` (matching the `sample_sequence_ids` returned by `/api/v1/asample`, with TTL controlled by `OPEN_RL_TOPK_CACHE_TTL_SECONDS`, default `3600`s) and strips the bulky top-K payload from the client response (~32x smaller client payload at `K=32`).
+2. On `/api/v1/forward_backward`, each `Datum` references its cached top-K via either Tinker protobuf `loss_fn_input_spans` (`SampledProvenanceSpan(sequence_id, offset, length)`) or `topk_sequence_id` (with optional `topk_offset`).
+3. The trainer worker fetches all blobs for the microbatch in one batched Redis `MGET` and decodes them directly into PyTorch tensors with `torch.frombuffer` (zero JSON parsing, zero Python nested-list loops). Inline `topk_token_ids`/`topk_logprobs` remain fully supported and can even be mixed in the same batch.
