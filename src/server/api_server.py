@@ -38,7 +38,7 @@ from server.model_metadata import (
 )
 from server.observability.router import router
 from server.sampling_dispatcher import SAMPLE_DEADLINE_SECONDS
-from server.sampling_store import SamplingStore
+from server.sampling_store import SamplingStore, decode_topk_rows, unpack_topk_b64
 from server.session_registry import SessionRegistry
 from server.store import get_state_store, get_store
 from server.vllm_options import split_stop
@@ -457,6 +457,9 @@ class AsampleRequest(BaseModel):
   num_samples: int = 1
   # The SDK has sent this under both names.
   prompt_logprobs: bool = Field(default=False, validation_alias=AliasChoices("prompt_logprobs", "include_prompt_logprobs"))
+  topk_sample_logprobs: int = Field(default=0, ge=0, le=1024)
+  topk_prompt_logprobs: int = Field(default=0, ge=0, le=0)
+  topk_transport: Literal["inline", "redis"] | None = None
   model_id: str | None = None
   sampling_session_id: str | None = None
   seq_id: int | None = None
@@ -716,6 +719,82 @@ def check_lora_jobs_per_runtime() -> None:
     raise RuntimeError(f"OPEN_RL_LORA_JOBS_PER_RUNTIME is {value!r}; it must be 0 (one runtime) or a positive number of jobs")
 
 
+def _decode_sample_json_topk(response: dict[str, Any]) -> dict[str, Any]:
+  """Expand binary base64 top-K fields back to nested `topk_logprobs` lists for legacy JSON clients."""
+  sequences = response.get("sequences")
+  has_b64_seq = isinstance(sequences, list) and any(
+    isinstance(seq, dict) and "topk_token_ids_b64" in seq and "topk_logprobs" not in seq for seq in sequences
+  )
+  has_b64_prompt = "topk_prompt_token_ids_b64" in response and "topk_prompt_logprobs" not in response
+  if not has_b64_seq and not has_b64_prompt:
+    return response
+  out = dict(response)
+  if has_b64_seq:
+    decoded_seqs = []
+    for seq in sequences:
+      if isinstance(seq, dict) and "topk_token_ids_b64" in seq and "topk_logprobs" not in seq:
+        entry = {k: v for k, v in seq.items() if k not in ("topk_token_ids_b64", "topk_logprobs_b64", "topk_length")}
+        entry["topk_logprobs"] = decode_topk_rows(seq)
+        decoded_seqs.append(entry)
+      else:
+        decoded_seqs.append(seq)
+    out["sequences"] = decoded_seqs
+  if has_b64_prompt:
+    prompt_seq = {
+      "topk_token_ids_b64": out.pop("topk_prompt_token_ids_b64"),
+      "topk_logprobs_b64": out.pop("topk_prompt_logprobs_b64", ""),
+      "topk_k": out.get("topk_prompt_k", 0),
+      "topk_length": out.pop("topk_prompt_length", 0),
+    }
+    out["topk_prompt_logprobs"] = decode_topk_rows(prompt_seq)
+  return out
+
+
+def _encode_sample_response_fast(result: dict[str, Any]) -> bytes:
+  """Encode a sample result dict as protobuf `SampleResponse`, forwarding binary top-K bytes directly."""
+  msg = proto_codec.pb.SampleResponse()
+  for seq in result.get("sequences") or []:
+    out = msg.sequences.add()
+    out.stop_reason = proto_codec._STOP_REASONS.get(str(seq.get("stop_reason")), proto_codec.pb.STOP_REASON_LENGTH)
+    out.tokens = proto_codec._to_bytes(proto_codec._INT32, seq.get("tokens") or [])
+    logprobs = seq.get("logprobs")
+    if logprobs:
+      out.logprobs = proto_codec._to_bytes(proto_codec._FLOAT32, (proto_codec._float_or_nan(v) for v in logprobs))
+    unpacked = unpack_topk_b64(seq)
+    if unpacked is not None:
+      ids_bytes, lps_bytes, k, length = unpacked
+      if length > 0 and k > 0:
+        out.topk_sampled_logprobs.token_ids = ids_bytes
+        out.topk_sampled_logprobs.logprobs = lps_bytes
+        out.topk_sampled_logprobs.k = k
+        out.topk_sampled_logprobs.length = length
+    elif seq.get("topk_logprobs") is not None:
+      proto_codec._encode_topk_logprobs(out.topk_sampled_logprobs, seq["topk_logprobs"], int(seq.get("topk_k") or 0))
+  prompt_logprobs = result.get("prompt_logprobs")
+  if prompt_logprobs:
+    msg.prompt_logprobs = proto_codec._to_bytes(proto_codec._FLOAT32, (proto_codec._float_or_nan(v) for v in prompt_logprobs))
+  if "topk_prompt_token_ids_b64" in result and "topk_prompt_logprobs_b64" in result:
+    unpacked_prompt = unpack_topk_b64(
+      {
+        "topk_token_ids_b64": result["topk_prompt_token_ids_b64"],
+        "topk_logprobs_b64": result["topk_prompt_logprobs_b64"],
+        "topk_k": result.get("topk_prompt_k", 0),
+        "topk_length": result.get("topk_prompt_length", 0),
+      }
+    )
+    if unpacked_prompt is not None:
+      ids_bytes, lps_bytes, k, length = unpacked_prompt
+      if length > 0 and k > 0:
+        msg.topk_prompt_logprobs.token_ids = ids_bytes
+        msg.topk_prompt_logprobs.logprobs = lps_bytes
+        msg.topk_prompt_logprobs.k = k
+        msg.topk_prompt_logprobs.length = length
+  elif result.get("topk_prompt_logprobs") is not None:
+    proto_codec._encode_topk_logprobs(msg.topk_prompt_logprobs, result["topk_prompt_logprobs"], int(result.get("topk_prompt_k") or 0))
+  msg.prompt_cache_hit_tokens = int(result.get("prompt_cache_hit_tokens") or 0)
+  return msg.SerializeToString()
+
+
 def translate_future_result(result: dict) -> dict:
   result_type = result.get("type")
   if result_type in {"model_created", "model_loaded_from_state"}:
@@ -750,7 +829,12 @@ def translate_future_result(result: dict) -> dict:
       response["path"] = tinker_state_path(response["path"])
     if result_type in ("state_saved", "sampler_weights_saved", "weights_saved"):
       response.pop("metrics", None)  # recorded by telemetry on the worker; not part of the SDK's save responses
+    if result_type == "sample_completed":
+      return _decode_sample_json_topk(response)
     return response
+
+  if result_type == "sample":
+    return _decode_sample_json_topk(result)
 
   return result
 
@@ -1203,7 +1287,10 @@ async def retrieve_future(req: RetrieveFutureRequest, accept: str = Header(defau
     return JSONResponse(status_code=400, content=result)
   if isinstance(result, dict):
     if proto_codec.PROTO_CONTENT_TYPE in accept:
-      encoded = proto_codec.encode_future_result(result)
+      if result.get("type") in ("sample_completed", "sample"):
+        encoded = _encode_sample_response_fast(result)
+      else:
+        encoded = proto_codec.encode_future_result(result)
       if encoded is not None:
         return Response(content=encoded, media_type=proto_codec.PROTO_CONTENT_TYPE)
     return translate_future_result(result)
@@ -1467,6 +1554,12 @@ async def wait_until_visible(path: Path) -> bool:
   return True
 
 
+def _resolve_topk_transport(requested: Literal["inline", "redis"] | None) -> Literal["inline", "redis"]:
+  if requested is not None:
+    return requested
+  return "redis" if os.getenv("OPEN_RL_TOPK_TRANSPORT", "inline").lower() == "redis" else "inline"
+
+
 async def accept_pool_sample(req: AsampleRequest, prompt: list[int]) -> str:
   """Missing weights are a 400, never a fallback to other weights."""
   ref = sampling_ref(req.model_id or req.sampling_session_id or "")
@@ -1498,6 +1591,8 @@ async def accept_pool_sample(req: AsampleRequest, prompt: list[int]) -> str:
       "prompt_token_ids": prompt,
       "sampling_params": {"n": req.num_samples, **params.model_dump(exclude={"stop"}), "stop": stop or [], "stop_token_ids": stop_token_ids or []},
       "include_prompt_logprobs": req.prompt_logprobs,
+      "topk_sample_logprobs": req.topk_sample_logprobs,
+      "topk_transport": _resolve_topk_transport(req.topk_transport),
     }
   )
 
@@ -1521,8 +1616,12 @@ async def asample(req: AsampleRequest):
         prompt_tokens=prompt,
         max_tokens=params.max_tokens,
         temperature=params.temperature,
+        top_p=params.top_p,
+        top_k=params.top_k,
         num_samples=num_samples,
         prompt_logprobs=req.prompt_logprobs,
+        topk_sample_logprobs=req.topk_sample_logprobs,
+        topk_transport=_resolve_topk_transport(req.topk_transport),
       )
     )
     return {"request_id": req_id, "sample_sequence_ids": sample_sequence_ids(req_id, num_samples)}

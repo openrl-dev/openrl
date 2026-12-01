@@ -11,6 +11,7 @@ from pydantic import BaseModel, model_validator
 
 class TensorData(BaseModel):
   data: list[int] | list[float]
+  shape: list[int] | None = None
 
 
 class Datum(BaseModel):
@@ -18,21 +19,57 @@ class Datum(BaseModel):
 
   model_input: list[int]
   loss_fn_inputs: dict[str, TensorData]
+  topk_sequence_id: str | None = None
+  topk_offset: int = 0
+  loss_fn_input_spans: list[dict[str, Any]] | None = None
 
   @model_validator(mode="before")
   @classmethod
   def flatten_wire_format(cls, raw: Any) -> Any:
     """Accept the Tinker wire datum, whose model_input is a list of token chunks
-    and whose loss_fn_inputs may be bare lists."""
-    if not isinstance(raw, dict) or not isinstance(raw.get("model_input"), dict):
+    and whose loss_fn_inputs may be bare 1D/2D lists or dicts with shape."""
+    if not isinstance(raw, dict):
       return raw
-    tokens: list[int] = []
-    for chunk in raw["model_input"].get("chunks", []):
-      tokens.extend(chunk.get("tokens", []))
-    loss_fn_inputs = {
-      key: value if isinstance(value, dict) and "data" in value else {"data": value} for key, value in raw.get("loss_fn_inputs", {}).items()
-    }
-    return {"model_input": tokens, "loss_fn_inputs": loss_fn_inputs}
+    if isinstance(raw.get("model_input"), dict):
+      tokens: list[int] = []
+      for chunk in raw["model_input"].get("chunks", []):
+        tokens.extend(chunk.get("tokens", []))
+    else:
+      tokens = raw.get("model_input")
+    raw_inputs = raw.get("loss_fn_inputs")
+    if not isinstance(raw_inputs, dict):
+      return raw
+    loss_fn_inputs: dict[str, Any] = {}
+    for key, value in raw_inputs.items():
+      if isinstance(value, TensorData):
+        loss_fn_inputs[key] = value
+      elif isinstance(value, dict) and "data" in value:
+        data = value["data"]
+        shape = value.get("shape")
+        if isinstance(data, list) and data and isinstance(data[0], list):
+          width = len(data[0])
+          if any(not isinstance(row, list) or len(row) != width for row in data):
+            raise ValueError(f"loss_fn_inputs[{key!r}] nested rows must all have equal width {width}")
+          shape = shape or [len(data), width]
+          data = [item for row in data for item in row]
+        loss_fn_inputs[key] = {"data": data, "shape": shape} if shape is not None else {"data": data}
+      elif isinstance(value, list) and value and isinstance(value[0], list):
+        width = len(value[0])
+        if any(not isinstance(row, list) or len(row) != width for row in value):
+          raise ValueError(f"loss_fn_inputs[{key!r}] nested rows must all have equal width {width}")
+        loss_fn_inputs[key] = {"data": [item for row in value for item in row], "shape": [len(value), width]}
+      elif isinstance(value, list):
+        loss_fn_inputs[key] = {"data": value}
+      else:
+        loss_fn_inputs[key] = value
+    out: dict[str, Any] = {"model_input": tokens, "loss_fn_inputs": loss_fn_inputs}
+    if "topk_sequence_id" in raw:
+      out["topk_sequence_id"] = raw["topk_sequence_id"]
+    if "topk_offset" in raw:
+      out["topk_offset"] = raw["topk_offset"]
+    if "loss_fn_input_spans" in raw:
+      out["loss_fn_input_spans"] = raw["loss_fn_input_spans"]
+    return out
 
 
 class LoraConfig(BaseModel):

@@ -5,6 +5,8 @@ import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+LOGPROBS_MODES = ("raw_logprobs", "processed_logprobs")
+
 # Every setting the sampler engine reads from the environment. The API server passes each one to sampler pods, so an
 # engine in the sampler's process and a vllm serve replica see the same values. VLLM_ARCHITECTURE_OVERRIDE depends on
 # the model, so worker_env sets it for each pod instead.
@@ -17,7 +19,22 @@ ENGINE_ENV = (
   "VLLM_ENABLE_MULTIMODAL",
   "VLLM_MAX_LORAS",
   "VLLM_MAX_LORA_RANK",
+  "VLLM_LOGPROBS_MODE",
+  "VLLM_MAX_LOGPROBS",
 )
+
+
+def logprobs_engine_kwargs() -> dict[str, Any]:
+  """Which distribution the sampler's logprobs describe, and how many it may return."""
+  kwargs: dict[str, Any] = {}
+  mode = os.getenv("VLLM_LOGPROBS_MODE")
+  if mode:
+    if mode not in LOGPROBS_MODES:
+      raise ValueError(f"VLLM_LOGPROBS_MODE must be one of {', '.join(LOGPROBS_MODES)}, got {mode!r}")
+    kwargs["logprobs_mode"] = mode
+  if max_logprobs := os.getenv("VLLM_MAX_LOGPROBS"):
+    kwargs["max_logprobs"] = int(max_logprobs)
+  return kwargs
 
 
 def text_only_engine_kwargs() -> dict:
@@ -112,13 +129,31 @@ def detected_device_memory_bytes() -> int:
 
 
 def sample_params(r: Mapping[str, Any]) -> dict[str, Any]:
-  """vLLM sampling params for a pool record, asking for the logprobs every result carries."""
-  return {**r["sampling_params"], "logprobs": 0, "prompt_logprobs": 0 if r["include_prompt_logprobs"] else None}
+  """vLLM sampling params for a pool record, asking for the logprobs (and top-K when requested) every result carries."""
+  topk_k = int(r.get("topk_sample_logprobs") or 0)
+  logprobs = max(1, topk_k) if topk_k > 0 else 0
+  return {**r["sampling_params"], "logprobs": logprobs, "prompt_logprobs": 0 if r["include_prompt_logprobs"] else None}
 
 
-def sample_result(sequences: list[tuple[list[int], list[float], str]], prompt_logprobs: list[float | None] | None) -> dict[str, Any]:
-  """The result a pool saves for a record, from each sequence's tokens, logprobs and stop reason."""
-  result: dict[str, Any] = {"type": "sample", "sequences": [{"tokens": t, "logprobs": lp, "stop_reason": s} for t, lp, s in sequences]}
+def sample_result(
+  sequences: list[tuple[list[int], list[float], str] | tuple[list[int], list[float], str, list[list[tuple[int, float]]] | None]],
+  prompt_logprobs: list[float | None] | None,
+  topk_k: int = 0,
+) -> dict[str, Any]:
+  """The result a pool saves for a record, from each sequence's tokens, logprobs, stop reason, and optional top-K logprobs."""
+  seq_dicts: list[dict[str, Any]] = []
+  for item in sequences:
+    if len(item) == 4:
+      t, lp, s, topk_lp = item
+    else:
+      t, lp, s = item
+      topk_lp = None
+    entry: dict[str, Any] = {"tokens": t, "logprobs": lp, "stop_reason": s}
+    if topk_lp is not None:
+      entry["topk_logprobs"] = topk_lp
+      entry["topk_k"] = int(topk_k)
+    seq_dicts.append(entry)
+  result: dict[str, Any] = {"type": "sample", "sequences": seq_dicts}
   if prompt_logprobs is not None:
     result["prompt_logprobs"] = prompt_logprobs
   return result
@@ -136,6 +171,7 @@ def engine_args(is_lora: bool, sleep_mode: bool = False) -> dict[str, Any]:
   # vLLM's own default of 0.92 has run FFT delta applies out of memory on an L4.
   args["gpu_memory_utilization"] = gpu_memory_utilization()
   args.update(sampler_batch_limits())
+  args.update(logprobs_engine_kwargs())
   if os.getenv("VLLM_ENFORCE_EAGER", "0") == "1":
     args["enforce_eager"] = True
   else:

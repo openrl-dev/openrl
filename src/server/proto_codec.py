@@ -59,6 +59,8 @@ _STOP_REASONS: dict[str, int] = {
   "length": pb.STOP_REASON_LENGTH,
 }
 
+_MASK_LOGPROB = -99999.0
+
 
 def _from_bytes(code: str, raw: bytes) -> array.array:
   arr = array.array(code)
@@ -112,6 +114,25 @@ def _decode_loss_config(msg: pb.ForwardBackwardRequest) -> dict[str, Any]:
   return dict(msg.loss_fn_config)
 
 
+def _decode_provenance_span(span: pb.ProvenanceSpan) -> dict[str, Any] | None:
+  kind = span.WhichOneof("span")
+  if kind == "sampled_tokens":
+    return {
+      "type": "sampled_tokens",
+      "sequence_id": span.sampled_tokens.sequence_id,
+      "offset": int(span.sampled_tokens.offset),
+      "length": int(span.sampled_tokens.length),
+    }
+  if kind == "prompt_tokens":
+    return {
+      "type": "prompt_tokens",
+      "sequence_id": span.prompt_tokens.sequence_id,
+      "offset": int(span.prompt_tokens.offset),
+      "length": int(span.prompt_tokens.length),
+    }
+  return None
+
+
 def decode_forward_backward(body: bytes) -> dict[str, Any]:
   """Decode a protobuf ``ForwardBackwardRequest`` into the JSON request shape.
 
@@ -126,12 +147,15 @@ def decode_forward_backward(body: bytes) -> dict[str, Any]:
 
   data = []
   for datum in msg.data:
-    data.append(
-      {
-        "model_input": {"chunks": [_decode_chunk(chunk) for chunk in datum.model_input]},
-        "loss_fn_inputs": {name: _decode_tensor(name, tensor) for name, tensor in datum.loss_fn_inputs.items()},
-      }
-    )
+    entry: dict[str, Any] = {
+      "model_input": {"chunks": [_decode_chunk(chunk) for chunk in datum.model_input]},
+      "loss_fn_inputs": {name: _decode_tensor(name, tensor) for name, tensor in datum.loss_fn_inputs.items()},
+    }
+    if datum.loss_fn_input_spans:
+      spans = [s for s in (_decode_provenance_span(sp) for sp in datum.loss_fn_input_spans) if s is not None]
+      if spans:
+        entry["loss_fn_input_spans"] = spans
+    data.append(entry)
   return {
     "model_id": msg.model_id,
     "seq_id": msg.seq_id,
@@ -155,6 +179,29 @@ def _float_or_nan(value: Any) -> float:
   return math.nan if value is None else float(value)
 
 
+def _encode_topk_logprobs(target: pb.TopkLogprobs, rows: Sequence[Any], k: int = 0) -> None:
+  """Populate a ``TopkLogprobs`` message from per-position ``[(token_id, logprob), ...]`` rows."""
+  length = len(rows)
+  inferred_k = k or max((len(row) for row in rows if row), default=0)
+  if length == 0 or inferred_k <= 0:
+    return
+  token_ids: list[int] = []
+  logprobs: list[float] = []
+  for row in rows:
+    entries = list(row or [])[:inferred_k]
+    for tid, lp in entries:
+      token_ids.append(int(tid))
+      logprobs.append(float(lp))
+    pad = inferred_k - len(entries)
+    if pad > 0:
+      token_ids.extend([0] * pad)
+      logprobs.extend([_MASK_LOGPROB] * pad)
+  target.token_ids = _to_bytes(_INT32, token_ids)
+  target.logprobs = _to_bytes(_FLOAT32, logprobs)
+  target.k = inferred_k
+  target.length = length
+
+
 def encode_sample_response(result: dict[str, Any]) -> bytes:
   """Encode a sampler result dict as a protobuf ``SampleResponse``."""
   msg = pb.SampleResponse()
@@ -165,9 +212,15 @@ def encode_sample_response(result: dict[str, Any]) -> bytes:
     logprobs = seq.get("logprobs")
     if logprobs:
       out.logprobs = _to_bytes(_FLOAT32, (_float_or_nan(v) for v in logprobs))
+    topk_logprobs = seq.get("topk_logprobs")
+    if topk_logprobs is not None:
+      _encode_topk_logprobs(out.topk_sampled_logprobs, topk_logprobs, int(seq.get("topk_k") or 0))
   prompt_logprobs = result.get("prompt_logprobs")
   if prompt_logprobs:
     msg.prompt_logprobs = _to_bytes(_FLOAT32, (_float_or_nan(v) for v in prompt_logprobs))
+  topk_prompt_logprobs = result.get("topk_prompt_logprobs")
+  if topk_prompt_logprobs is not None:
+    _encode_topk_logprobs(msg.topk_prompt_logprobs, topk_prompt_logprobs, int(result.get("topk_prompt_k") or 0))
   msg.prompt_cache_hit_tokens = int(result.get("prompt_cache_hit_tokens") or 0)
   return msg.SerializeToString()
 

@@ -1,9 +1,17 @@
 """Each sampling pool's pending requests are one Redis stream, read without removal.
 Results land in the `open_rl:future:<id>` list that `retrieve_future` already reads."""
 
+import base64
 import json
+import math
+import os
+import struct
+import sys
+import threading
 import time
 from array import array
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import redis.asyncio as redis
@@ -13,8 +21,230 @@ from server.telemetry import sample_answered
 RESULT_TTL_SECONDS = 300
 # An accepted request may never get a result, so its idempotency key expires instead of staying until Redis is full.
 PENDING_TTL_SECONDS = 3 * 24 * 3600
+# Top-K sampler logprobs cached in Redis for direct trainer lookup by sequence_id (bypassing client & API JSON).
+TOPK_CACHE_TTL_SECONDS = int(os.getenv("OPEN_RL_TOPK_CACHE_TTL_SECONDS", "3600"))
+LOCAL_TOPK_CACHE_MAX = int(os.getenv("OPEN_RL_LOCAL_TOPK_CACHE_MAX", "4096"))
 # The API server reads streams this many entries at a time, so a backlog of long prompts never sits in memory at once.
 SWEEP_PAGE = 100
+
+TOPK_MASK_LOGPROB = -99999.0
+_LITTLE_ENDIAN = sys.byteorder == "little"
+_INF = math.inf
+_TOPK_BLOB_HEADER = struct.Struct("<II")
+_LOCAL_TOPK_CACHE: OrderedDict[str, bytes] = OrderedDict()
+_LOCAL_TOPK_LOCK = threading.Lock()
+
+
+def _array_to_le_bytes(code: str, values: Sequence[Any]) -> bytes:
+  arr = values if isinstance(values, array) and values.typecode == code else array(code, values)
+  if not _LITTLE_ENDIAN:
+    arr = array(code, arr)
+    arr.byteswap()
+  return arr.tobytes()
+
+
+def _le_bytes_to_array(code: str, raw: bytes) -> array:
+  arr = array(code)
+  arr.frombytes(raw)
+  if not _LITTLE_ENDIAN:
+    arr.byteswap()
+  return arr
+
+
+def pack_topk_arrays(token_ids: Sequence[int], logprobs: Sequence[float], k: int, length: int) -> dict[str, Any]:
+  """Pack flat `[length, k]` int32 token IDs and float32 logprobs as base64 little-endian strings.
+
+  The byte layout matches `tinker_public_pb2.TopkLogprobs` directly so the API server can forward
+  decoded bytes straight into the protobuf response without Python per-token loops.
+  """
+  k = int(k)
+  length = int(length)
+  if length <= 0 or k <= 0:
+    return {"topk_token_ids_b64": "", "topk_logprobs_b64": "", "topk_k": k, "topk_length": length}
+  expected = length * k
+  if len(token_ids) != expected or len(logprobs) != expected:
+    raise ValueError(f"Expected {expected} top-k entries for length={length}, k={k}; got {len(token_ids)} and {len(logprobs)}")
+  return {
+    "topk_token_ids_b64": base64.b64encode(_array_to_le_bytes("i", token_ids)).decode("ascii"),
+    "topk_logprobs_b64": base64.b64encode(_array_to_le_bytes("f", logprobs)).decode("ascii"),
+    "topk_k": k,
+    "topk_length": length,
+  }
+
+
+def pack_topk_rows(rows: Sequence[Any], k: int = 0) -> dict[str, Any]:
+  """Pack legacy per-position `[(token_id, logprob), ...]` rows into the flat binary base64 wire format."""
+  length = len(rows)
+  inferred_k = int(k) or max((len(row) for row in rows if row), default=0)
+  if length == 0 or inferred_k <= 0:
+    return {"topk_token_ids_b64": "", "topk_logprobs_b64": "", "topk_k": inferred_k, "topk_length": length}
+  total = length * inferred_k
+  ids = [0] * total
+  lps = [TOPK_MASK_LOGPROB] * total
+  inf = _INF
+  mask = TOPK_MASK_LOGPROB
+  for pos, row in enumerate(rows):
+    if not row:
+      continue
+    base = pos * inferred_k
+    limit = inferred_k if len(row) > inferred_k else len(row)
+    for j in range(limit):
+      tid, lp = row[j]
+      ids[base + j] = int(tid)
+      fval = float(lp)
+      lps[base + j] = fval if (fval > -9999.0 and fval != inf) else mask
+  return pack_topk_arrays(ids, lps, inferred_k, length)
+
+
+def unpack_topk_b64(seq: Mapping[str, Any]) -> tuple[bytes, bytes, int, int] | None:
+  """Return `(token_ids_le_bytes, logprobs_le_bytes, k, length)` if `seq` carries binary top-K fields."""
+  ids_b64 = seq.get("topk_token_ids_b64")
+  lps_b64 = seq.get("topk_logprobs_b64")
+  if ids_b64 is None or lps_b64 is None:
+    return None
+  k = int(seq.get("topk_k") or 0)
+  length = int(seq.get("topk_length") or 0)
+  if length <= 0 or k <= 0:
+    return b"", b"", k, length
+  return base64.b64decode(ids_b64), base64.b64decode(lps_b64), k, length
+
+
+def decode_topk_rows(seq: Mapping[str, Any]) -> list[list[list[int | float]]] | None:
+  """Decode binary top-K fields back to legacy nested `[[tid, lp], ...]` rows for JSON HTTP clients."""
+  unpacked = unpack_topk_b64(seq)
+  if unpacked is None:
+    return None
+  ids_bytes, lps_bytes, k, length = unpacked
+  if length <= 0 or k <= 0:
+    return [[] for _ in range(max(0, length))]
+  ids = _le_bytes_to_array("i", ids_bytes)
+  lps = _le_bytes_to_array("f", lps_bytes)
+  rows: list[list[list[int | float]]] = []
+  for pos in range(length):
+    base = pos * k
+    end = k
+    while end > 0 and ids[base + end - 1] == 0 and lps[base + end - 1] <= -99990.0:
+      end -= 1
+    rows.append([[int(ids[base + j]), float(lps[base + j])] for j in range(end)])
+  return rows
+
+
+def compact_sample_result(result: dict[str, Any]) -> dict[str, Any]:
+  """Convert any legacy nested `topk_logprobs` lists in a sample result into compact binary base64 fields."""
+  if result.get("type") not in ("sample", "sample_completed"):
+    return result
+  sequences = result.get("sequences")
+  has_legacy_seq = isinstance(sequences, list) and any(
+    isinstance(seq, dict) and seq.get("topk_logprobs") is not None and "topk_token_ids_b64" not in seq for seq in sequences
+  )
+  has_legacy_prompt = result.get("topk_prompt_logprobs") is not None and "topk_prompt_token_ids_b64" not in result
+  if not has_legacy_seq and not has_legacy_prompt:
+    return result
+  out = dict(result)
+  if has_legacy_seq:
+    new_seqs = []
+    for seq in sequences:
+      if isinstance(seq, dict) and seq.get("topk_logprobs") is not None and "topk_token_ids_b64" not in seq:
+        packed = pack_topk_rows(seq["topk_logprobs"], int(seq.get("topk_k") or 0))
+        entry = {key: val for key, val in seq.items() if key != "topk_logprobs"}
+        entry.update(packed)
+        new_seqs.append(entry)
+      else:
+        new_seqs.append(seq)
+    out["sequences"] = new_seqs
+  if has_legacy_prompt:
+    packed_prompt = pack_topk_rows(result["topk_prompt_logprobs"], int(result.get("topk_prompt_k") or 0))
+    out.pop("topk_prompt_logprobs", None)
+    out["topk_prompt_token_ids_b64"] = packed_prompt["topk_token_ids_b64"]
+    out["topk_prompt_logprobs_b64"] = packed_prompt["topk_logprobs_b64"]
+    out["topk_prompt_k"] = packed_prompt["topk_k"]
+    out["topk_prompt_length"] = packed_prompt["topk_length"]
+  return out
+
+
+def topk_cache_key(sequence_id: str) -> str:
+  return f"open_rl:topk:{sequence_id}"
+
+
+def pack_topk_blob(ids_bytes: bytes, lps_bytes: bytes, k: int, length: int) -> bytes:
+  """Pack little-endian int32 token IDs and float32 logprobs into a single binary Redis blob.
+
+  Layout: `<II` header (`length`, `k`) followed by `length * k * 4` int32 bytes and
+  `length * k * 4` float32 bytes.
+  """
+  k = int(k)
+  length = int(length)
+  if k < 0 or length < 0:
+    raise ValueError(f"Invalid top-K blob dimensions: length={length}, k={k}")
+  expected = length * k * 4
+  if len(ids_bytes) != expected or len(lps_bytes) != expected:
+    raise ValueError(f"Expected {expected} bytes each for length={length}, k={k}; got {len(ids_bytes)} and {len(lps_bytes)}")
+  return _TOPK_BLOB_HEADER.pack(length, k) + ids_bytes + lps_bytes
+
+
+def unpack_topk_blob(raw: bytes) -> tuple[bytes, bytes, int, int]:
+  """Unpack a binary Redis top-K blob into `(ids_le_bytes, lps_le_bytes, k, length)`."""
+  if len(raw) < _TOPK_BLOB_HEADER.size:
+    raise ValueError(f"Corrupt top-K blob: expected at least {_TOPK_BLOB_HEADER.size} bytes, got {len(raw)}")
+  length, k = _TOPK_BLOB_HEADER.unpack_from(raw, 0)
+  nbytes = length * k * 4
+  expected_total = _TOPK_BLOB_HEADER.size + 2 * nbytes
+  if len(raw) != expected_total:
+    raise ValueError(f"Corrupt top-K blob for length={length}, k={k}: expected {expected_total} bytes, got {len(raw)}")
+  ids_start = _TOPK_BLOB_HEADER.size
+  lps_start = ids_start + nbytes
+  return raw[ids_start:lps_start], raw[lps_start:], k, length
+
+
+def put_local_topk_blob(sequence_id: str, blob: bytes) -> None:
+  """Store a top-K blob in the process-local bounded cache (used in single-process mode without Redis)."""
+  with _LOCAL_TOPK_LOCK:
+    _LOCAL_TOPK_CACHE[sequence_id] = blob
+    _LOCAL_TOPK_CACHE.move_to_end(sequence_id)
+    while len(_LOCAL_TOPK_CACHE) > LOCAL_TOPK_CACHE_MAX:
+      _LOCAL_TOPK_CACHE.popitem(last=False)
+
+
+def get_local_topk_blob(sequence_id: str) -> bytes | None:
+  """Fetch a top-K blob from the process-local cache, or None on miss."""
+  with _LOCAL_TOPK_LOCK:
+    return _LOCAL_TOPK_CACHE.get(sequence_id)
+
+
+def extract_topk_blobs_for_redis(request_id: str, result: dict[str, Any]) -> tuple[dict[str, Any], list[tuple[str, bytes]]]:
+  """Strip per-sequence top-K arrays from `result` and return `(stripped_result, [(sequence_id, blob), ...])`.
+
+  The sequence IDs match `api_server.sample_sequence_ids(request_id, num_samples)` (`f"{request_id}:{index}"`),
+  allowing the trainer to fetch top-K directly from Redis while the client only sees the lightweight sequence ID.
+  """
+  compacted = compact_sample_result(result)
+  sequences = compacted.get("sequences")
+  if not isinstance(sequences, list):
+    return compacted, []
+  blobs: list[tuple[str, bytes]] = []
+  new_seqs: list[Any] = []
+  stripped_any = False
+  for index, seq in enumerate(sequences):
+    if isinstance(seq, dict):
+      unpacked = unpack_topk_b64(seq)
+      if unpacked is not None:
+        ids_bytes, lps_bytes, k, length = unpacked
+        seq_id = f"{request_id}:{index}"
+        if length > 0 and k > 0:
+          blobs.append((seq_id, pack_topk_blob(ids_bytes, lps_bytes, k, length)))
+        entry = {key: val for key, val in seq.items() if key not in ("topk_token_ids_b64", "topk_logprobs_b64", "topk_logprobs")}
+        entry["topk_sequence_id"] = seq_id
+        entry["topk_k"] = k
+        entry["topk_length"] = length
+        new_seqs.append(entry)
+        stripped_any = True
+        continue
+    new_seqs.append(seq)
+  if not stripped_any:
+    return compacted, []
+  out = dict(compacted)
+  out["sequences"] = new_seqs
+  return out, blobs
 
 
 def stream_key(pool: str) -> str:
@@ -99,12 +329,20 @@ class SamplingStore:
     """Save the first final result and drop the pending entry. False if it already has one. A saved result is recorded
     as a sample its client got, started at started_at, or when the request was accepted."""
     stream, future, entry_id = stream_key(record["pool"]), future_key(record["request_id"]), record["entry_id"]
+    topk_blobs: list[tuple[str, bytes]] = []
+    if record.get("topk_transport") == "redis":
+      stripped, topk_blobs = extract_topk_blobs_for_redis(record["request_id"], result)
+      payload = json.dumps(stripped)
+    else:
+      payload = json.dumps(compact_sample_result(result))
 
     async def save(pipe) -> bool:
       if not await pipe.xrange(stream, entry_id, entry_id):
         return False
       pipe.multi()
-      pipe.rpush(future, json.dumps(result))
+      for seq_id, blob in topk_blobs:
+        pipe.set(topk_cache_key(seq_id), blob, ex=TOPK_CACHE_TTL_SECONDS)
+      pipe.rpush(future, payload)
       pipe.expire(future, RESULT_TTL_SECONDS)
       pipe.xdel(stream, entry_id)
       if key := record.get("idempotency_key"):

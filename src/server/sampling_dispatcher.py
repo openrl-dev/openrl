@@ -8,6 +8,7 @@ import contextlib
 import itertools
 import json
 import logging
+import math
 import os
 import signal
 import time
@@ -18,7 +19,7 @@ from typing import Any
 import httpx
 import redis.asyncio as redis
 
-from server.sampling_store import SamplingStore, accepted_at, job_of
+from server.sampling_store import TOPK_MASK_LOGPROB, SamplingStore, accepted_at, job_of, pack_topk_arrays
 from server.telemetry import serving, set_phase
 from server.vllm_options import SAMPLER_PORT, sample_params, sample_result
 
@@ -65,14 +66,81 @@ class RevisionUnloadable(Exception):
     self.revision, self.held = revision, held
 
 
-def to_result(body: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
+def _parse_token_id(token_str: str) -> int:
+  return int(token_str.removeprefix("token_id:"))
+
+
+def _extract_item_token_id(item: dict[str, Any]) -> int:
+  """Extract integer token ID across vLLM 0.30 (``token='token_id:N'``) and 0.32+ (``token_id=N``)."""
+  if "token_id" in item and item["token_id"] is not None:
+    return int(item["token_id"])
+  return _parse_token_id(item["token"])
+
+
+_INF = math.inf
+
+
+def _pack_content_topk(content: list[dict[str, Any]], topk_k: int) -> dict[str, Any]:
+  """Pack vLLM `/inference/v1/generate` logprobs content directly into binary int32/float32 base64 arrays."""
+  length = len(content)
+  total = length * topk_k
+  ids = [0] * total
+  lps = [TOPK_MASK_LOGPROB] * total
+  inf = _INF
+  mask = TOPK_MASK_LOGPROB
+  for pos, e in enumerate(content):
+    raw_top = e.get("top_logprobs")
+    if not raw_top:
+      continue
+    base = pos * topk_k
+    limit = topk_k if len(raw_top) > topk_k else len(raw_top)
+    for j in range(limit):
+      item = raw_top[j]
+      tid = item.get("token_id")
+      ids[base + j] = int(tid) if tid is not None else _parse_token_id(item["token"])
+      lp = item.get("logprob")
+      if lp is not None:
+        fval = float(lp)
+        lps[base + j] = fval if (fval > -9999.0 and fval != inf) else mask
+  return pack_topk_arrays(ids, lps, topk_k, length)
+
+
+def to_result(body: dict[str, Any], record: dict[str, Any], *, compact: bool = False) -> dict[str, Any]:
   """The result for a vLLM /inference/v1/generate response."""
-  sequences = [(c["token_ids"], [e["logprob"] for e in c["logprobs"]["content"]], c["finish_reason"]) for c in body["choices"]]
+  topk_k = int(record.get("topk_sample_logprobs") or 0)
+  sequences = []
+  topk_packed: list[dict[str, Any]] = []
+  for c in body["choices"]:
+    content = c["logprobs"]["content"]
+    logprobs = [float(e["logprob"]) if e.get("logprob") is not None else -9999.0 for e in content]
+    if topk_k > 0 and compact:
+      topk_packed.append(_pack_content_topk(content, topk_k))
+      sequences.append((c["token_ids"], logprobs, c["finish_reason"]))
+      continue
+    topk_rows: list[list[tuple[int, float]]] | None = None
+    if topk_k > 0:
+      topk_rows = []
+      for e in content:
+        raw_top = e.get("top_logprobs") or []
+        row = [
+          (
+            _extract_item_token_id(item),
+            float(item["logprob"]) if (item.get("logprob") is not None and float(item["logprob"]) > -9999.0) else -99999.0,
+          )
+          for item in raw_top[:topk_k]
+        ]
+        topk_rows.append(row)
+    sequences.append((c["token_ids"], logprobs, c["finish_reason"], topk_rows))
   prompt_logprobs = None
   if record["include_prompt_logprobs"]:
     pairs = zip(record["prompt_token_ids"], body["prompt_logprobs"], strict=True)
     prompt_logprobs = [None if e is None else e[str(token)]["logprob"] for token, e in pairs]
-  return sample_result(sequences, prompt_logprobs)
+  if topk_k > 0 and compact:
+    result = sample_result(sequences, prompt_logprobs, topk_k=0)
+    for seq_entry, packed in zip(result["sequences"], topk_packed, strict=True):
+      seq_entry.update(packed)
+    return result
+  return sample_result(sequences, prompt_logprobs, topk_k=topk_k)
 
 
 class Dispatcher:
@@ -227,6 +295,8 @@ class HttpSampler:
     """The result, or None when the answer did not come from the record's revision."""
     target, sent = r["revision"] or "default", time.monotonic()
     params = sample_params(r)
+    if not params.get("stop"):
+      params["detokenize"] = False
     attempt_id = f"{r['request_id']}-{uuid.uuid4().hex[:8]}"
     # The store hands prompts back as array('I'), which JSON cannot encode.
     body = {"request_id": attempt_id, "token_ids": list(r["prompt_token_ids"]), "model": r["model"], "sampling_params": params}
@@ -240,7 +310,7 @@ class HttpSampler:
     if response.status_code != 200 or await self.version_after_answer(replica) != target or self.paused.get(replica, 0.0) >= sent:
       return None
     try:
-      return to_result(response.json(), r)
+      return to_result(response.json(), r, compact=True)
     except (KeyError, TypeError, ValueError) as exc:
       return failed(f"Sampler response broke the contract: {exc!r}")
 
