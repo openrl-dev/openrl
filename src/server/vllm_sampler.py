@@ -112,7 +112,7 @@ def _pack_vllm_topk(steps: Any, num_tokens: int, topk_k: int) -> dict[str, Any]:
         else:
           unique_seen += 1
       contiguous = seen_bits == (1 << (count + 1)) - 2
-      if fallback or not (contiguous and (count == topk_k or count == unique_seen)):
+      if fallback or not (contiguous and count in (topk_k, unique_seen)):
         ids[base : base + topk_k] = [0] * topk_k
         lps[base : base + topk_k] = [mask] * topk_k
         dedup: dict[int, float] = {}
