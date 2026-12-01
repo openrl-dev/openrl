@@ -165,9 +165,23 @@ result = await training_client.forward_backward_async(
 )
 ```
 
-### 5. Using with PPO (`loss_fn="ppo"`)
+### 5. Standalone Score Centering (`loss_fn="reinforce"`)
 
-All three toggles also compose with `loss_fn="ppo"` alongside `clip_range` and `kl_coeff`. Note that PPO's objective clipping (`clip_range`) is not accounted for inside `compute_score_center`, so the exact zero-drift property of `importance_sampling` does not hold for clipped PPO and the expected gradient under a constant advantage can be non-zero whenever clipping activates:
+To use standalone unweighted Score Centering without importance sampling or MIS (matching Marek & Ryabinin, 2026), pass `loss_fn="reinforce"` with `"score_centering": 1.0` (and optional `"top_p"` / `"temperature"` replay):
+
+```python
+result = await training_client.forward_backward_async(
+  datums,
+  loss_fn="reinforce",
+  loss_fn_config={
+    "score_centering": 1.0,
+  },
+)
+```
+
+### 6. Using MIS and Top-p Replay with PPO (`loss_fn="ppo"`)
+
+`mis_rho_min`, `mis_rho_max`, `top_p`, and `temperature` compose with `loss_fn="ppo"` alongside `clip_range` and `kl_coeff`. (`score_centering` is rejected on `loss_fn="ppo"` because PPO's sign-dependent objective clipping is not accounted for by symmetric score centering; use `loss_fn="reinforce"` or `loss_fn="importance_sampling"` for Score Centering.)
 
 ```python
 result = await training_client.forward_backward_async(
@@ -178,7 +192,6 @@ result = await training_client.forward_backward_async(
     "kl_coeff": 0.0,
     "mis_rho_min": 0.5,
     "mis_rho_max": 5.0,
-    "score_centering": 1.0,
     "top_p": 0.95,
     "temperature": 1.0,
   },

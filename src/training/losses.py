@@ -152,9 +152,12 @@ def compute_score_center(
   sampler_topk_logprobs: torch.Tensor,
   rho_min: float | None = None,
   rho_max: float | None = None,
+  weighted: bool = True,
 ) -> torch.Tensor:
   """Toggle 3 (Score Centering): surrogate ``S_t`` whose gradient is the expected
-  MIS-weighted score under the sampler, ``E_{v~q}[m(v) rho(v) grad log p(v)]``."""
+  score under the sampler:
+  - ``weighted=True`` (MIS-weighted IS): ``E_{v~q}[m(v) rho(v) grad log p(v)]``
+  - ``weighted=False`` (unweighted REINFORCE): ``E_{v~q}[grad log p(v)]``."""
   sampler_valid = (sampler_topk_logprobs > MASK_LOGPROB_THRESHOLD) & torch.isfinite(sampler_topk_logprobs)
   trainer_valid = torch.isfinite(trainer_topk_logprobs)
   valid = sampler_valid & trainer_valid
@@ -162,16 +165,21 @@ def compute_score_center(
   p = torch.where(valid, torch.exp(safe_trainer_lp.detach()), torch.zeros_like(safe_trainer_lp))
   safe_sampler_lp = torch.where(sampler_valid, sampler_topk_logprobs, torch.zeros_like(sampler_topk_logprobs))
   q = torch.where(sampler_valid, torch.exp(safe_sampler_lp), torch.zeros_like(p))
-  ratio = p / q.clamp_min(1e-30)
-  masked = valid & ~_in_range(ratio, rho_min, rho_max)
 
   # Tail bucket: everything the sampler did not record (or the trainer zeroed).
   p_tail = (1.0 - p.sum(dim=-1)).clamp_min(0.0)
   q_tail = (1.0 - q.sum(dim=-1)).clamp_min(0.0)
-  tail_ratio = p_tail / q_tail.clamp_min(1e-12)
-  tail_masked = (p_tail > 1e-6) & ~_in_range(tail_ratio, rho_min, rho_max)
 
-  coef = -p * masked.to(p.dtype) + p * tail_masked.to(p.dtype).unsqueeze(-1)
+  if not weighted:
+    rho_tail = torch.where(p_tail > 1e-6, q_tail / p_tail.clamp_min(1e-12), torch.ones_like(p_tail))
+    coef = q - rho_tail.unsqueeze(-1) * p
+  else:
+    ratio = p / q.clamp_min(1e-30)
+    masked = valid & ~_in_range(ratio, rho_min, rho_max)
+    tail_ratio = p_tail / q_tail.clamp_min(1e-12)
+    tail_masked = (p_tail > 1e-6) & ~_in_range(tail_ratio, rho_min, rho_max)
+    coef = -p * masked.to(p.dtype) + p * tail_masked.to(p.dtype).unsqueeze(-1)
+
   return (coef.detach() * torch.where(valid, safe_trainer_lp, torch.zeros_like(safe_trainer_lp))).sum(dim=-1)
 
 
@@ -181,14 +189,36 @@ def apply_score_centering(
   sampler_topk_logprobs: torch.Tensor,
   rho_min: float | None = None,
   rho_max: float | None = None,
+  weighted: bool = True,
 ) -> torch.Tensor:
   """Return ``weighted_ratio - (S_t - stop_grad(S_t))``."""
-  score_center = compute_score_center(trainer_topk_logprobs, sampler_topk_logprobs, rho_min, rho_max)
+  score_center = compute_score_center(trainer_topk_logprobs, sampler_topk_logprobs, rho_min, rho_max, weighted=weighted)
   return weighted_ratio - (score_center - score_center.detach())
 
 
 def cross_entropy_loss(target_logprobs: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
   return -target_logprobs * weights
+
+
+def reinforce_loss(
+  target_logprobs: torch.Tensor,
+  weights: torch.Tensor,
+  advantages: torch.Tensor,
+  loss_config: dict[str, Any] | None = None,
+  trainer_topk_logprobs: torch.Tensor | None = None,
+  sampler_topk_logprobs: torch.Tensor | None = None,
+) -> torch.Tensor:
+  """Unweighted REINFORCE policy gradient with optional standalone Score Centering."""
+  cfg = parse_off_policy_config(loss_config)
+  if cfg.uses_mis:
+    raise ValueError("mis_rho_min/mis_rho_max require loss_fn='importance_sampling' or 'ppo', not 'reinforce'")
+  effective_logprobs = target_logprobs
+  if cfg.score_centering:
+    if trainer_topk_logprobs is None or sampler_topk_logprobs is None:
+      raise ValueError("loss_fn_config['score_centering'] requires topk_token_ids and topk_logprobs")
+    effective_logprobs = apply_score_centering(effective_logprobs, trainer_topk_logprobs, sampler_topk_logprobs, weighted=False)
+  elementwise_loss = -(effective_logprobs * advantages) * weights
+  return torch.nan_to_num(elementwise_loss, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def importance_sampling_loss(
@@ -219,14 +249,12 @@ def ppo_loss(
   old_logprobs: torch.Tensor,
   advantages: torch.Tensor,
   loss_config: dict[str, Any] | None,
-  trainer_topk_logprobs: torch.Tensor | None = None,
-  sampler_topk_logprobs: torch.Tensor | None = None,
 ) -> torch.Tensor:
   cfg = parse_off_policy_config(loss_config)
+  if cfg.score_centering:
+    raise ValueError("loss_fn_config['score_centering'] is not supported with loss_fn='ppo'; use loss_fn='reinforce' or 'importance_sampling'")
   diff = torch.clamp(target_logprobs - old_logprobs, min=-20.0, max=20.0)
   ratio = torch.exp(diff)
-  if cfg.score_centering and (trainer_topk_logprobs is None or sampler_topk_logprobs is None):
-    raise ValueError("loss_fn_config['score_centering'] requires topk_token_ids and topk_logprobs")
   epsilon = loss_config.get("clip_range", 0.2) if loss_config else 0.2
   surr1 = ratio * advantages
   surr2 = torch.clamp(ratio, 1.0 - epsilon, 1.0 + epsilon) * advantages
@@ -238,9 +266,6 @@ def ppo_loss(
   if cfg.uses_mis:
     mis_mask = compute_mis_mask(ratio, cfg.mis_rho_min, cfg.mis_rho_max)
     elementwise_objective = elementwise_objective * mis_mask
-  if cfg.score_centering:
-    score_center = compute_score_center(trainer_topk_logprobs, sampler_topk_logprobs, cfg.mis_rho_min, cfg.mis_rho_max)
-    elementwise_objective = elementwise_objective - (score_center - score_center.detach()) * advantages
   return -(elementwise_objective * weights)
 
 

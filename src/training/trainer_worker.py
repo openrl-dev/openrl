@@ -160,7 +160,13 @@ class BaseTrainerWorker:
       filler = local_data[0] if local_data else data[0]
       local_batches.extend([[(FILLER_DATUM_INDEX, filler)]] * filler_passes)
 
-    off_policy_cfg = losses.parse_off_policy_config(loss_config) if loss_fn in ("importance_sampling", "ppo") else losses.OffPolicyConfig()
+    off_policy_cfg = (
+      losses.parse_off_policy_config(loss_config) if loss_fn in ("reinforce", "importance_sampling", "ppo") else losses.OffPolicyConfig()
+    )
+    if loss_fn == "ppo" and off_policy_cfg.score_centering:
+      raise ValueError("loss_fn_config['score_centering'] is not supported with loss_fn='ppo'; use loss_fn='reinforce' or 'importance_sampling'")
+    if loss_fn == "reinforce" and off_policy_cfg.uses_mis:
+      raise ValueError("mis_rho_min/mis_rho_max require loss_fn='importance_sampling' or 'ppo', not 'reinforce'")
 
     total_loss = 0.0
     for batch in local_batches:
@@ -194,6 +200,16 @@ class BaseTrainerWorker:
       match loss_fn:
         case "cross_entropy":
           elementwise_loss = losses.cross_entropy_loss(target_logprobs, weights)
+        case "reinforce":
+          advantages = self.pad_sequences([datum.loss_fn_inputs["advantages"].data for datum in batch_data], lengths, torch.float32)
+          elementwise_loss = losses.reinforce_loss(
+            target_logprobs,
+            weights,
+            advantages,
+            loss_config,
+            trainer_topk_logprobs=trainer_topk_logprobs,
+            sampler_topk_logprobs=sampler_topk_logprobs,
+          )
         case "importance_sampling":
           old_logprobs = self.pad_sequences([datum.loss_fn_inputs["logprobs"].data for datum in batch_data], lengths, torch.float32)
           advantages = self.pad_sequences([datum.loss_fn_inputs["advantages"].data for datum in batch_data], lengths, torch.float32)
@@ -215,8 +231,6 @@ class BaseTrainerWorker:
             old_logprobs,
             advantages,
             loss_config,
-            trainer_topk_logprobs=trainer_topk_logprobs,
-            sampler_topk_logprobs=sampler_topk_logprobs,
           )
         case _:
           raise NotImplementedError(f"Loss {loss_fn} not supported")

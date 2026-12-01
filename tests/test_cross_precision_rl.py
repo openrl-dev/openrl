@@ -330,14 +330,12 @@ class TrainerEndToEndTogglesTest(unittest.TestCase):
       ),
     ]
 
-    loss_config = {
-      "top_p": 0.95,
-      "temperature": 1.0,
-      "mis_rho_min": 0.1,
-      "mis_rho_max": 5.0,
-      "score_centering": 1.0,
-    }
-    for loss_fn in ("importance_sampling", "ppo"):
+    cases = [
+      ("importance_sampling", {"top_p": 0.95, "temperature": 1.0, "mis_rho_min": 0.1, "mis_rho_max": 5.0, "score_centering": 1.0}),
+      ("reinforce", {"top_p": 0.95, "temperature": 1.0, "score_centering": 1.0}),
+      ("ppo", {"top_p": 0.95, "temperature": 1.0, "mis_rho_min": 0.1, "mis_rho_max": 5.0}),
+    ]
+    for loss_fn, loss_config in cases:
       model.zero_grad()
       result = worker.forward_backward(model, datums, loss_fn, loss_config=loss_config)
       self.assertIn("loss:mean", result["metrics"])
@@ -395,6 +393,57 @@ class TopkWireCodecTest(unittest.TestCase):
     )
     restored = commands.parse_command(commands.wire(cmd))
     self.assertEqual(restored, cmd)
+
+
+class ReinforceScoreCenteringTest(unittest.TestCase):
+  def test_reinforce_score_centering_removes_drift_with_full_topk(self) -> None:
+    """E_{y~q}[grad_z L_reinforce_SC(y)] == 0 to machine precision for constant advantage."""
+    torch.manual_seed(11)
+    vocab = 10
+    z_train = torch.randn(vocab, dtype=torch.float64, requires_grad=True)
+    z_samp = z_train.detach() + 0.8 * torch.randn(vocab, dtype=torch.float64)
+    q_lp = torch.log_softmax(z_samp, dim=-1)
+    q_probs = torch.exp(q_lp)
+
+    expected_grad = torch.zeros(vocab, dtype=torch.float64)
+    for y in range(vocab):
+      z = z_train.detach().clone().requires_grad_(True)
+      p_lp = torch.log_softmax(z, dim=-1)
+      loss = losses.reinforce_loss(
+        target_logprobs=p_lp[y : y + 1],
+        weights=torch.ones(1, dtype=torch.float64),
+        advantages=torch.ones(1, dtype=torch.float64),
+        loss_config={"score_centering": 1},
+        trainer_topk_logprobs=p_lp.unsqueeze(0),
+        sampler_topk_logprobs=q_lp.unsqueeze(0),
+      )
+      loss.backward()
+      assert z.grad is not None
+      expected_grad += q_probs[y] * z.grad
+    torch.testing.assert_close(expected_grad, torch.zeros_like(expected_grad), atol=1e-6, rtol=1e-6)
+
+  def test_reinforce_score_centering_on_policy_is_zero_and_rejects_mis(self) -> None:
+    lp = torch.log_softmax(torch.tensor([[1.0, 0.2, -0.5, -1.3]]), dim=-1)
+    sc = losses.compute_score_center(lp, lp, weighted=False)
+    torch.testing.assert_close(sc, torch.zeros_like(sc), atol=1e-6, rtol=1e-6)
+
+    with self.assertRaises(ValueError):
+      losses.reinforce_loss(
+        target_logprobs=torch.tensor([-0.5]),
+        weights=torch.ones(1),
+        advantages=torch.ones(1),
+        loss_config={"mis_rho_max": 5.0},
+      )
+
+  def test_ppo_rejects_score_centering(self) -> None:
+    with self.assertRaisesRegex(ValueError, "not supported with loss_fn='ppo'"):
+      losses.ppo_loss(
+        target_logprobs=torch.tensor([-0.5]),
+        weights=torch.ones(1),
+        old_logprobs=torch.tensor([-0.5]),
+        advantages=torch.ones(1),
+        loss_config={"score_centering": 1},
+      )
 
 
 if __name__ == "__main__":
