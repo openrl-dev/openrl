@@ -85,6 +85,7 @@ def _pack_vllm_topk(steps: Any, num_tokens: int, topk_k: int) -> dict[str, Any]:
         continue
       base = pos * topk_k
       count = 0
+      unique_seen = 0
       seen_bits = 0
       fallback = False
       for i in range(s, e):
@@ -94,23 +95,38 @@ def _pack_vllm_topk(steps: Any, num_tokens: int, topk_k: int) -> dict[str, Any]:
           break
         if r <= topk_k:
           bit = 1 << r
+          idx = base + r - 1
+          tid = flat_tids[i]
           if seen_bits & bit:
+            # vLLM V1 FlatLogprobs prepends sampled_token without deduplicating it from top_1..top_K.
+            if ids[idx] == tid:
+              continue
             fallback = True
             break
           seen_bits |= bit
-          idx = base + r - 1
           lp = flat_lps[i]
-          ids[idx] = flat_tids[i]
+          ids[idx] = tid
           lps[idx] = lp if (lp > -9999.0 and lp != inf) else mask
           count += 1
+          unique_seen += 1
+        else:
+          unique_seen += 1
       contiguous = seen_bits == (1 << (count + 1)) - 2
-      if fallback or not (contiguous and (count == topk_k or count == (e - s))):
+      if fallback or not (contiguous and (count == topk_k or count == unique_seen)):
         ids[base : base + topk_k] = [0] * topk_k
         lps[base : base + topk_k] = [mask] * topk_k
-        step_dict = {flat_tids[i]: type("_LP", (), {"logprob": flat_lps[i], "rank": flat_ranks[i]})() for i in range(s, e)}
-        for j, (tid, lp) in enumerate(_sort_step_topk(step_dict, topk_k)):
-          ids[base + j] = tid
-          lps[base + j] = lp
+        dedup: dict[int, float] = {}
+        for i in range(s, e):
+          tid = flat_tids[i]
+          if tid not in dedup:
+            dedup[tid] = flat_lps[i]
+        ranked = sorted(
+          dedup.items(),
+          key=lambda item: (-(float(item[1]) if math.isfinite(float(item[1])) else -1e9), int(item[0])),
+        )[:topk_k]
+        for j, (tid, lp) in enumerate(ranked):
+          ids[base + j] = int(tid)
+          lps[base + j] = _finite_topk_logprob(lp)
     return pack_topk_arrays(ids, lps, topk_k, length)
 
   length = len(steps)

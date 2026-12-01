@@ -164,6 +164,41 @@ class FastTopkEquivalenceTest(unittest.TestCase):
     )
     self.assertEqual(_pack_vllm_topk(flat, 2, k), _pack_vllm_topk(dict_steps, 2, k))
 
+  def test_flat_logprobs_deduplicates_vllm_v1_prepended_sampled_token(self) -> None:
+    """vLLM V1 FlatLogprobs prepends sampled_token even when it already appears in top_1..top_K."""
+    k = 3
+    dict_steps = [
+      # Sampled token is rank 1 (prepended and repeated at rank 1).
+      {
+        10: SimpleNamespace(logprob=-0.2, rank=1),
+        11: SimpleNamespace(logprob=-0.8, rank=2),
+        12: SimpleNamespace(logprob=-1.5, rank=3),
+      },
+      # Sampled token is rank 2 (prepended and repeated at rank 2).
+      {
+        20: SimpleNamespace(logprob=-0.1, rank=1),
+        21: SimpleNamespace(logprob=-0.6, rank=2),
+        22: SimpleNamespace(logprob=-2.2, rank=3),
+      },
+      # Sampled token is outside top-K (rank 42), followed by top_1..top_K.
+      {
+        99: SimpleNamespace(logprob=-9.0, rank=42),
+        30: SimpleNamespace(logprob=-0.3, rank=1),
+        31: SimpleNamespace(logprob=-0.9, rank=2),
+        32: SimpleNamespace(logprob=-1.8, rank=3),
+      },
+    ]
+    flat = SimpleNamespace(
+      start_indices=[0, 4, 8],
+      end_indices=[4, 8, 12],
+      token_ids=[10, 10, 11, 12, 21, 20, 21, 22, 99, 30, 31, 32],
+      logprobs=[-0.2, -0.2, -0.8, -1.5, -0.6, -0.1, -0.6, -2.2, -9.0, -0.3, -0.9, -1.8],
+      ranks=[1, 1, 2, 3, 2, 1, 2, 3, 42, 1, 2, 3],
+    )
+    with patch("server.vllm_sampler._finite_topk_logprob", side_effect=AssertionError("unexpected fallback")):
+      packed = _pack_vllm_topk(flat, 3, k)
+    self.assertEqual(packed, _pack_vllm_topk(dict_steps, 3, k))
+
   def test_json_backwards_compatibility_in_translate_future_result(self) -> None:
     rows = [[(10, -0.25), (11, -1.5), (12, -99999.0)], [(20, -0.125), (21, -2.0)]]
     packed = pack_topk_rows(rows, k=3)

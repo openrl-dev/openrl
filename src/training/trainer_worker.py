@@ -52,11 +52,11 @@ def chunk_target_and_topk_logprobs(
   logits = logits.float()
   if top_p < 1.0 or temperature != 1.0:
     logits = losses.apply_top_p(logits, top_p=top_p, temperature=temperature)
-  log_probs = torch.nn.functional.log_softmax(logits, dim=-1)
-  target_lp = log_probs.gather(dim=-1, index=target_token_ids.unsqueeze(-1)).squeeze(-1)
+  lse = torch.logsumexp(logits, dim=-1)
+  target_lp = logits.gather(dim=-1, index=target_token_ids.unsqueeze(-1)).squeeze(-1) - lse
   if topk_token_ids is None:
     return target_lp, hidden.new_empty((0,))
-  topk_lp = log_probs.gather(dim=-1, index=topk_token_ids)
+  topk_lp = logits.gather(dim=-1, index=topk_token_ids) - lse.unsqueeze(-1)
   return target_lp, topk_lp
 
 
