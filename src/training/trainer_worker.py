@@ -584,6 +584,7 @@ class BaseTrainerWorker:
 
       logprobs = []
       topk_logprobs: list[list[tuple[int, float]]] | None = [] if topk_sample_logprobs > 0 else None
+      actual_topk_k = 0
       for token_step_idx in range(len(generated_tokens)):
         score_tensor = outputs.scores[token_step_idx]
         logprob_dist = torch.nn.functional.log_softmax(score_tensor[seq_idx], dim=-1)
@@ -592,13 +593,14 @@ class BaseTrainerWorker:
         logprobs.append(self.sanitize_float(logprob))
         if topk_logprobs is not None:
           k = min(int(topk_sample_logprobs), int(logprob_dist.shape[-1]))
+          actual_topk_k = k
           vals, idxs = torch.topk(logprob_dist, k=k, dim=-1)
           topk_logprobs.append([(int(tid), self.sanitize_float(float(lp))) for tid, lp in zip(idxs.cpu().tolist(), vals.cpu().tolist(), strict=True)])
 
       seq_entry: dict[str, Any] = {"tokens": generated_tokens, "logprobs": logprobs, "stop_reason": "stop"}
       if topk_logprobs is not None:
         seq_entry["topk_logprobs"] = topk_logprobs
-        seq_entry["topk_k"] = int(topk_sample_logprobs)
+        seq_entry["topk_k"] = actual_topk_k
       sequences_out.append(seq_entry)
 
     result = {"sequences": sequences_out}

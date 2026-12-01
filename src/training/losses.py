@@ -22,6 +22,7 @@ differ even at identical step weights. Three independent toggles in
    moves the policy.
 """
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -70,23 +71,23 @@ def parse_off_policy_config(loss_config: dict[str, Any] | None) -> OffPolicyConf
 
   top_p_raw = loss_config.get("top_p")
   top_p = 1.0 if top_p_raw is None else float(top_p_raw)
-  if not (0.0 < top_p <= 1.0):
-    raise ValueError(f"loss_fn_config['top_p'] must be in (0.0, 1.0], got {top_p}")
+  if not math.isfinite(top_p) or not (0.0 < top_p <= 1.0):
+    raise ValueError(f"loss_fn_config['top_p'] must be a finite float in (0.0, 1.0], got {top_p}")
 
   temp_raw = loss_config.get("temperature")
   temperature = 1.0 if temp_raw is None else float(temp_raw)
-  if temperature <= 0.0:
-    raise ValueError(f"loss_fn_config['temperature'] must be > 0, got {temperature}")
+  if not math.isfinite(temperature) or temperature <= 0.0:
+    raise ValueError(f"loss_fn_config['temperature'] must be a finite float > 0, got {temperature}")
 
   rho_min_raw = loss_config.get("mis_rho_min")
   mis_rho_min = None if rho_min_raw is None else float(rho_min_raw)
-  if mis_rho_min is not None and mis_rho_min < 0.0:
-    raise ValueError(f"loss_fn_config['mis_rho_min'] must be >= 0, got {mis_rho_min}")
+  if mis_rho_min is not None and (not math.isfinite(mis_rho_min) or mis_rho_min < 0.0):
+    raise ValueError(f"loss_fn_config['mis_rho_min'] must be a finite float >= 0, got {mis_rho_min}")
 
   rho_max_raw = loss_config.get("mis_rho_max")
   mis_rho_max = None if rho_max_raw is None else float(rho_max_raw)
-  if mis_rho_max is not None and mis_rho_max <= 0.0:
-    raise ValueError(f"loss_fn_config['mis_rho_max'] must be > 0, got {mis_rho_max}")
+  if mis_rho_max is not None and (not math.isfinite(mis_rho_max) or mis_rho_max <= 0.0):
+    raise ValueError(f"loss_fn_config['mis_rho_max'] must be a finite float > 0, got {mis_rho_max}")
 
   if mis_rho_min is not None and mis_rho_max is not None and mis_rho_min > mis_rho_max:
     raise ValueError(f"loss_fn_config['mis_rho_min'] ({mis_rho_min}) must be <= loss_fn_config['mis_rho_max'] ({mis_rho_max})")

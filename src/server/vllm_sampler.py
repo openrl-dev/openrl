@@ -115,16 +115,18 @@ def _pack_vllm_topk(steps: Any, num_tokens: int, topk_k: int) -> dict[str, Any]:
       if fallback or not (contiguous and count in (topk_k, unique_seen)):
         ids[base : base + topk_k] = [0] * topk_k
         lps[base : base + topk_k] = [mask] * topk_k
-        dedup: dict[int, float] = {}
+        dedup: dict[int, tuple[int | None, float]] = {}
         for i in range(s, e):
-          tid = flat_tids[i]
-          if tid not in dedup:
-            dedup[tid] = flat_lps[i]
+          dedup[flat_tids[i]] = (flat_ranks[i], flat_lps[i])
         ranked = sorted(
           dedup.items(),
-          key=lambda item: (-(float(item[1]) if math.isfinite(float(item[1])) else -1e9), int(item[0])),
+          key=lambda item: (
+            item[1][0] if item[1][0] is not None else 10**9,
+            -(float(item[1][1]) if math.isfinite(float(item[1][1])) else -1e9),
+            int(item[0]),
+          ),
         )[:topk_k]
-        for j, (tid, lp) in enumerate(ranked):
+        for j, (tid, (_, lp)) in enumerate(ranked):
           ids[base + j] = int(tid)
           lps[base + j] = _finite_topk_logprob(lp)
     return pack_topk_arrays(ids, lps, topk_k, length)
@@ -278,7 +280,9 @@ class Sampler:
       sequences.append((tokens, logprobs, choice.finish_reason))
     prompt_logprobs = None
     if r["include_prompt_logprobs"]:
-      prompt_logprobs = [None if step is None else _finite_sample_logprob(step[token].logprob) for token, step in zip(prompt, final.prompt_logprobs)]
+      prompt_logprobs = [
+        None if (not step or token not in step) else _finite_sample_logprob(step[token].logprob) for token, step in zip(prompt, final.prompt_logprobs)
+      ]
     result = sample_result(sequences, prompt_logprobs, topk_k=0)
     if topk_k > 0:
       for seq_entry, packed in zip(result["sequences"], topk_packed, strict=True):

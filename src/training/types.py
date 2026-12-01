@@ -44,11 +44,17 @@ class Datum(BaseModel):
         data = value["data"]
         shape = value.get("shape")
         if isinstance(data, list) and data and isinstance(data[0], list):
-          shape = shape or [len(data), len(data[0])]
+          width = len(data[0])
+          if any(not isinstance(row, list) or len(row) != width for row in data):
+            raise ValueError(f"loss_fn_inputs[{key!r}] nested rows must all have equal width {width}")
+          shape = shape or [len(data), width]
           data = [item for row in data for item in row]
         loss_fn_inputs[key] = {"data": data, "shape": shape} if shape is not None else {"data": data}
       elif isinstance(value, list) and value and isinstance(value[0], list):
-        loss_fn_inputs[key] = {"data": [item for row in value for item in row], "shape": [len(value), len(value[0])]}
+        width = len(value[0])
+        if any(not isinstance(row, list) or len(row) != width for row in value):
+          raise ValueError(f"loss_fn_inputs[{key!r}] nested rows must all have equal width {width}")
+        loss_fn_inputs[key] = {"data": [item for row in value for item in row], "shape": [len(value), width]}
       elif isinstance(value, list):
         loss_fn_inputs[key] = {"data": value}
       else:

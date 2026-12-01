@@ -1,11 +1,11 @@
-# Off-Policy RL Corrections (IS, MIS, Score Centering, and Top-p Replay)
+# Training–Inference Mismatch (TIM) Corrections (IS, MIS, Score Centering, and Top-p Replay)
 
-When the trainer policy `pi_trainer` and the sampler policy `pi_sampler` diverge (for example, due to cross-precision training/sampling, inference engine kernel differences, or multi-step off-policy updates), token-level probability ratios `rho_t = pi_trainer(y_t) / pi_sampler(y_t)` can exhibit heavy tails and introduce gradient drift.
+In disaggregated RL, even in zero-staleness (on-policy weight) setups, the trainer policy `pi_trainer` and the sampler policy `pi_sampler` can diverge due to **Training–Inference Mismatch (TIM)** (cross-precision training/sampling such as BF16 vs. FP8/INT8, cross-accelerator or inference-engine kernel differences, or nucleus truncation). The same corrections also apply if rollouts are stale. Left uncorrected, token-level probability ratios `rho_t = pi_trainer(y_t) / pi_sampler(y_t)` exhibit heavy tails and introduce gradient drift.
 
-OpenRL supports three composable off-policy correction toggles through the standard `tinker==0.29.0` `loss_fn_config` dictionary on both `loss_fn="importance_sampling"` and `loss_fn="ppo"`:
+OpenRL supports three composable TIM correction toggles through the standard `tinker==0.29.0` `loss_fn_config` dictionary on both `loss_fn="importance_sampling"` and `loss_fn="ppo"`:
 
 1. **Masked Importance Sampling (MIS)**: rejects tokens whose probability ratio falls outside `[mis_rho_min, mis_rho_max]`.
-2. **Score Centering (SC)**: subtracts the sampler-expected MIS-weighted score using per-position top-K sampler logprobs so a constant advantage produces zero expected policy drift.
+2. **Score Centering (SC)** ([Marek & Ryabinin, 2026, *Score Centering Stabilizes Off-policy Reinforcement Learning*](https://arxiv.org/abs/2609.20807)): estimates and subtracts the sampler-expected MIS-weighted score using per-position top-K sampler logprobs so a constant advantage does not accumulate policy drift.
 3. **Top-p Replay**: replays the sampler's `top_p` nucleus truncation and `temperature` scaling on trainer logits before `log_softmax`.
 
 ## Configuration Reference
@@ -84,7 +84,7 @@ result = await training_client.forward_backward_async(
 
 ### 3. Score Centering + MIS (SC + MIS)
 
-MIS rejects extreme ratios, which reduces variance but reintroduces a non-zero expected score under `pi_sampler` when advantages have a non-zero mean. Score Centering removes that drift by subtracting the sampler-expected MIS-weighted score estimated from the sampler's top-K logprobs (plus an analytical tail bucket for tokens outside top-K).
+MIS rejects extreme ratios, which reduces variance but reintroduces a non-zero expected score under `pi_sampler` when advantages have a non-zero mean. Score Centering reduces that drift by subtracting an estimate of the sampler-expected MIS-weighted score computed from the sampler's top-K logprobs plus an analytical tail-bucket approximation for tokens outside top-K. (Because the tail bucket evaluates a single aggregate ratio `p_tail / q_tail`, it is an approximation and may not reflect mixed per-token MIS decisions inside the tail.)
 
 Step 1: Request top-K sampler logprobs with `topk_sample_logprobs`:
 
@@ -97,9 +97,18 @@ response = await sampling_client.sample_async(
 )
 ```
 
-Step 2: Attach `topk_token_ids` and `topk_logprobs` to `Datum.loss_fn_inputs` and enable `score_centering`:
+Step 2: Select a rollout from `response.sequences`, build all datum arrays from that same sequence, attach its `topk_token_ids` and `topk_logprobs`, and enable `score_centering`:
 
 ```python
+seq = response.sequences[0]
+full_tokens = prompt_tokens + list(seq.tokens)
+input_tokens = full_tokens[:-1]
+target_tokens = full_tokens[1:]
+prompt_pad = len(prompt_tokens) - 1
+
+weights = [0.0] * prompt_pad + [1.0] * len(seq.tokens)
+old_logprobs = [0.0] * prompt_pad + list(seq.logprobs)
+advantages = [0.0] * prompt_pad + [advantage] * len(seq.tokens)
 topk = seq.topk_logprobs_np  # shape [T_comp, K] (token_ids: int32, logprobs: float32)
 
 datum = types.Datum(
@@ -158,7 +167,7 @@ result = await training_client.forward_backward_async(
 
 ### 5. Using with PPO (`loss_fn="ppo"`)
 
-All three toggles work identically with `loss_fn="ppo"` alongside `clip_range` and `kl_coeff`:
+All three toggles also compose with `loss_fn="ppo"` alongside `clip_range` and `kl_coeff`. Note that PPO's objective clipping (`clip_range`) is not accounted for inside `compute_score_center`, so the exact zero-drift property of `importance_sampling` does not hold for clipped PPO and the expected gradient under a constant advantage can be non-zero whenever clipping activates:
 
 ```python
 result = await training_client.forward_backward_async(

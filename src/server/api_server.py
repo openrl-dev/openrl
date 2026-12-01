@@ -440,8 +440,8 @@ class AsampleRequest(BaseModel):
   num_samples: int = 1
   # The SDK has sent this under both names.
   prompt_logprobs: bool = Field(default=False, validation_alias=AliasChoices("prompt_logprobs", "include_prompt_logprobs"))
-  topk_sample_logprobs: int = Field(default=0, ge=0)
-  topk_prompt_logprobs: int = Field(default=0, ge=0)
+  topk_sample_logprobs: int = Field(default=0, ge=0, le=1024)
+  topk_prompt_logprobs: int = Field(default=0, ge=0, le=0)
   model_id: str | None = None
   sampling_session_id: str | None = None
   seq_id: int | None = None
