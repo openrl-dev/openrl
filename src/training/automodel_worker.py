@@ -40,8 +40,9 @@ import torch.distributed as dist
 import torch.utils.checkpoint
 from transformers import AutoConfig, AutoTokenizer
 
+from training import losses
 from training.distributed import is_primary
-from training.trainer_worker import BaseTrainerWorker, Datum
+from training.trainer_worker import BaseTrainerWorker, Datum, validate_topk_token_ids
 from training.types import FFTConfig, LoraConfig
 
 TMP_DIR = os.getenv("OPEN_RL_TMP_DIR", "/tmp/open-rl")
@@ -122,6 +123,30 @@ def chunk_target_logprob(hidden: torch.Tensor, weight: torch.Tensor, targets: to
   if softcap is not None:
     logits = softcap * torch.tanh(logits / softcap)
   return logits.gather(dim=-1, index=targets.unsqueeze(-1)).squeeze(-1) - torch.logsumexp(logits, dim=-1)
+
+
+def chunk_target_and_topk_logprob(
+  hidden: torch.Tensor,
+  weight: torch.Tensor,
+  targets: torch.Tensor,
+  softcap: float | None,
+  top_p: float,
+  temperature: float,
+  topk_token_ids: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Chunked target and optional top-K logprobs with fp32 top-p / temperature replay."""
+  logits = torch.nn.functional.linear(hidden, weight).float()
+  if softcap is not None:
+    logits = softcap * torch.tanh(logits / softcap)
+  if top_p < 1.0 or temperature != 1.0:
+    logits = losses.apply_top_p(logits, top_p=top_p, temperature=temperature)
+  lse = torch.logsumexp(logits, dim=-1)
+  target_lp = logits.gather(dim=-1, index=targets.unsqueeze(-1)).squeeze(-1) - lse
+  if topk_token_ids is None:
+    return target_lp, hidden.new_empty((0,))
+  validate_topk_token_ids(topk_token_ids, logits.shape[-1])
+  topk_lp = logits.gather(dim=-1, index=topk_token_ids) - lse.unsqueeze(-1)
+  return target_lp, topk_lp
 
 
 def round_robin_permutation(cp_size: int, padded_seq_len: int, device: torch.device) -> torch.Tensor:
@@ -456,7 +481,11 @@ class AutomodelTrainingWorker(BaseTrainerWorker):
     # Gemma 4's CP forward does not pass hidden states up; read the text model's output instead.
     captured: dict[str, torch.Tensor] = {}
     text_model = getattr(getattr(model, "model", None), "language_model", None)
-    hook = text_model.register_forward_hook(lambda _, __, out: captured.update(hidden=out.last_hidden_state)) if model_shard is not None else None
+    hook = (
+      text_model.register_forward_hook(lambda _, __, out: captured.update(hidden=out.last_hidden_state))
+      if (model_shard is not None and text_model is not None)
+      else None
+    )
     try:
       outputs = model(
         input_ids=batch["input_ids"], position_ids=batch["position_ids"], use_cache=False, logits_to_keep=1, output_hidden_states=True, **aux
@@ -494,6 +523,154 @@ class AutomodelTrainingWorker(BaseTrainerWorker):
         else chunk_target_logprob(*args)
       )
     return torch.cat(chunks).reshape(batch, seq_len)
+
+  def compute_target_and_topk_logprobs(
+    self,
+    model: torch.nn.Module,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    target_token_ids: torch.Tensor,
+    *,
+    top_p: float = 1.0,
+    temperature: float = 1.0,
+    topk_token_ids: torch.Tensor | None = None,
+  ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Per-position target and optional top-K logprobs with DTensor unsharding and CP support."""
+    seq_len = target_token_ids.shape[1]
+    if self.cp_size > 1:
+      return self.compute_target_and_topk_logprobs_cp(
+        model,
+        input_ids[:, :seq_len],
+        target_token_ids,
+        top_p=top_p,
+        temperature=temperature,
+        topk_token_ids=topk_token_ids,
+      )
+    mask = None if bool(attention_mask.all()) else attention_mask
+    outputs = model(input_ids=input_ids, attention_mask=mask, use_cache=False, logits_to_keep=1, output_hidden_states=True)
+    return self.project_target_and_topk_logprobs(
+      model,
+      outputs.hidden_states[-1][:, :seq_len],
+      target_token_ids,
+      top_p=top_p,
+      temperature=temperature,
+      topk_token_ids=topk_token_ids,
+    )
+
+  def compute_target_and_topk_logprobs_cp(
+    self,
+    model: torch.nn.Module,
+    input_ids: torch.Tensor,
+    target_token_ids: torch.Tensor,
+    *,
+    top_p: float = 1.0,
+    temperature: float = 1.0,
+    topk_token_ids: torch.Tensor | None = None,
+  ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Target and optional top-K logprobs of one sequence sharded over the CP group."""
+    seq_len = target_token_ids.shape[1]
+    cp_mesh = self.device_mesh["cp"]
+    cp_rank = cp_mesh.get_local_rank()
+    batch = {"input_ids": input_ids, "labels": target_token_ids.clone()}
+    model_shard = getattr(model, "_cp_shard_batch_aux_only", None)
+    if model_shard is not None:
+      context, batch, layout = model_shard(cp_mesh, None, batch)
+    else:
+      from nemo_automodel.components.distributed.context_parallel.sharder import shard_batch_aux_only
+
+      context, batch, layout = shard_batch_aux_only(cp_mesh, None, batch)
+    self.close_cp_context()
+    self.cp_context = contextlib.ExitStack()
+    self.cp_context.enter_context(context())
+    aux = {key: batch[key] for key in ("padding_mask", "_packed_seq_ids") if key in batch}
+    captured: dict[str, torch.Tensor] = {}
+    text_model = getattr(getattr(model, "model", None), "language_model", None)
+    hook = (
+      text_model.register_forward_hook(lambda _, __, out: captured.update(hidden=out.last_hidden_state))
+      if (model_shard is not None and text_model is not None)
+      else None
+    )
+    try:
+      outputs = model(
+        input_ids=batch["input_ids"], position_ids=batch["position_ids"], use_cache=False, logits_to_keep=1, output_hidden_states=True, **aux
+      )
+    finally:
+      if hook is not None:
+        hook.remove()
+    hidden = outputs.hidden_states[-1] if outputs.hidden_states is not None else captured["hidden"]
+    local_len = hidden.shape[1]
+    local_topk_ids: torch.Tensor | None = None
+    if topk_token_ids is not None:
+      padded_len = getattr(layout, "padded_seq_len", self.cp_size * local_len)
+      padded_topk = (
+        torch.nn.functional.pad(topk_token_ids, (0, 0, 0, padded_len - seq_len), value=0) if seq_len < padded_len else topk_token_ids[:, :padded_len]
+      )
+      if model_shard is not None:
+        local_topk_ids = padded_topk[:, cp_rank * local_len : (cp_rank + 1) * local_len]
+      else:
+        perm = round_robin_permutation(self.cp_size, padded_len, padded_topk.device)
+        local_positions = perm[cp_rank * local_len : (cp_rank + 1) * local_len]
+        local_topk_ids = padded_topk[:, local_positions]
+    local_target, local_topk = self.project_target_and_topk_logprobs(
+      model,
+      hidden,
+      batch["labels"].clamp_min(0),
+      top_p=top_p,
+      temperature=temperature,
+      topk_token_ids=local_topk_ids,
+    )
+    gathered_target = GatherSequenceShards.apply(local_target, cp_mesh.get_group(), self.cp_size, cp_rank)
+    gathered_topk = GatherSequenceShards.apply(local_topk, cp_mesh.get_group(), self.cp_size, cp_rank) if local_topk is not None else None
+    if model_shard is not None:
+      return gathered_target[:, :seq_len], (gathered_topk[:, :seq_len] if gathered_topk is not None else None)
+    order = round_robin_permutation(self.cp_size, layout.padded_seq_len, gathered_target.device)
+    target_out = torch.zeros_like(gathered_target).index_copy(1, order, gathered_target)[:, :seq_len]
+    topk_out = torch.zeros_like(gathered_topk).index_copy(1, order, gathered_topk)[:, :seq_len] if gathered_topk is not None else None
+    return target_out, topk_out
+
+  def project_target_and_topk_logprobs(
+    self,
+    model: torch.nn.Module,
+    hidden: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    top_p: float = 1.0,
+    temperature: float = 1.0,
+    topk_token_ids: torch.Tensor | None = None,
+  ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Chunked target and optional top-K logprobs from final hidden states, unsharding DTensors."""
+    seq_len = targets.shape[1]
+    if is_dtensor(hidden):
+      hidden = hidden.full_tensor()
+    head = model.get_output_embeddings()
+    weight = head.weight.full_tensor() if is_dtensor(head.weight) else head.weight
+    if topk_token_ids is not None:
+      validate_topk_token_ids(topk_token_ids, int(weight.shape[0]))
+    softcap = getattr(model.config.get_text_config(), "final_logit_softcapping", None)
+
+    batch = hidden.shape[0]
+    flat_hidden = hidden.reshape(batch * seq_len, -1)
+    flat_targets = targets.reshape(batch * seq_len)
+    flat_topk = topk_token_ids.reshape(batch * seq_len, -1) if topk_token_ids is not None else None
+    target_chunks: list[torch.Tensor] = []
+    topk_chunks: list[torch.Tensor] = []
+    for start in range(0, flat_hidden.shape[0], LOGPROB_CHUNK):
+      h_chunk = flat_hidden[start : start + LOGPROB_CHUNK]
+      t_chunk = flat_targets[start : start + LOGPROB_CHUNK]
+      k_chunk = flat_topk[start : start + LOGPROB_CHUNK] if flat_topk is not None else None
+      args = (h_chunk, weight, t_chunk, softcap, top_p, temperature, k_chunk)
+      t_lp, k_lp = (
+        torch.utils.checkpoint.checkpoint(chunk_target_and_topk_logprob, *args, use_reentrant=False)
+        if torch.is_grad_enabled()
+        else chunk_target_and_topk_logprob(*args)
+      )
+      target_chunks.append(t_lp)
+      if flat_topk is not None:
+        topk_chunks.append(k_lp)
+    target_logprobs = torch.cat(target_chunks).reshape(batch, seq_len)
+    if flat_topk is None:
+      return target_logprobs, None
+    return target_logprobs, torch.cat(topk_chunks).reshape(batch, seq_len, topk_token_ids.shape[-1])
 
   def optim_step(self, adam_params: dict[str, Any], model_id: str | None = None) -> dict[str, Any]:
     assert self.model is not None, "Model must be loaded first."
