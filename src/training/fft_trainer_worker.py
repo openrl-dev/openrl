@@ -477,8 +477,21 @@ class FFTTrainingWorker(BaseTrainerWorker):
     temperature: float = 0.0,
     model_id: str | None = None,
     include_prompt_logprobs: bool = False,
+    top_p: float = 1.0,
+    top_k: int = -1,
+    topk_sample_logprobs: int = 0,
   ) -> dict[str, Any]:
-    return super().generate(self.model, prompt_tokens, max_tokens, num_samples, temperature, include_prompt_logprobs)
+    return super().generate(
+      self.model,
+      prompt_tokens,
+      max_tokens,
+      num_samples,
+      temperature,
+      include_prompt_logprobs,
+      top_p=top_p,
+      top_k=top_k,
+      topk_sample_logprobs=topk_sample_logprobs,
+    )
 
   def sleep(self) -> None:
     """Offload GPU tensors to pinned host CPU memory and empty CUDA allocator cache."""
