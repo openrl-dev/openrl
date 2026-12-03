@@ -4,9 +4,14 @@ Results land in the `open_rl:future:<id>` list that `retrieve_future` already re
 import base64
 import json
 import math
+import os
+import re
+import struct
 import sys
+import threading
 import time
 from array import array
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -17,12 +22,147 @@ from server.telemetry import sample_answered
 RESULT_TTL_SECONDS = 300
 # An accepted request may never get a result, so its idempotency key expires instead of staying until Redis is full.
 PENDING_TTL_SECONDS = 3 * 24 * 3600
+# Dedicated top-K stability cache configuration (strictly isolated from control-plane AOF Redis).
+TOPK_CACHE_ENV = (
+  "OPEN_RL_TOPK_REDIS_URL",
+  "OPEN_RL_TOPK_CACHE_TTL_SECONDS",
+  "OPEN_RL_TOPK_CACHE_DELETE_ON_CONSUME",
+  "OPEN_RL_TOPK_MGET_BATCH_SIZE",
+)
+TOPK_CACHE_TTL_SECONDS = int(os.getenv("OPEN_RL_TOPK_CACHE_TTL_SECONDS", "3600"))
+LOCAL_TOPK_CACHE_MAX = int(os.getenv("OPEN_RL_LOCAL_TOPK_CACHE_MAX", "4096"))
+TOPK_CACHE_MAX_BYTES = int(os.getenv("OPEN_RL_TOPK_CACHE_MAX_BYTES", str(512 * 1024 * 1024)))
+TOPK_MGET_BATCH_SIZE = max(1, int(os.getenv("OPEN_RL_TOPK_MGET_BATCH_SIZE", "64")))
 # The API server reads streams this many entries at a time, so a backlog of long prompts never sits in memory at once.
 SWEEP_PAGE = 100
 
 TOPK_MASK_LOGPROB = -99999.0
 _LITTLE_ENDIAN = sys.byteorder == "little"
 _INF = math.inf
+_TOPK_BLOB_HEADER = struct.Struct("<II")
+_SEQUENCE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,256}$")
+_LOCAL_TOPK_CACHE: OrderedDict[str, bytes] = OrderedDict()
+_LOCAL_TOPK_BYTES = 0
+_LOCAL_TOPK_LOCK = threading.Lock()
+
+
+def topk_redis_url() -> str | None:
+  """Return the dedicated volatile top-K cache Redis URL, or None if server-side caching is disabled."""
+  return os.getenv("OPEN_RL_TOPK_REDIS_URL") or None
+
+
+def topk_delete_on_consume() -> bool:
+  """Whether top-K cache entries are deleted once consumed by a trainer batch."""
+  return os.getenv("OPEN_RL_TOPK_CACHE_DELETE_ON_CONSUME", "1").strip().lower() not in ("0", "false", "no")
+
+
+def validate_sequence_id(sequence_id: str) -> str:
+  """Validate a sequence_id before constructing a top-K cache key."""
+  if not isinstance(sequence_id, str) or not _SEQUENCE_ID_RE.match(sequence_id):
+    raise ValueError(f"Invalid top-K sequence_id {sequence_id!r}")
+  return sequence_id
+
+
+def topk_cache_key(sequence_id: str) -> str:
+  return f"open_rl:topk:{validate_sequence_id(sequence_id)}"
+
+
+def pack_topk_blob(ids_bytes: bytes, lps_bytes: bytes, k: int, length: int) -> bytes:
+  """Pack little-endian int32 token IDs and float32 logprobs into a single binary cache blob.
+
+  Layout: `<II` header (`length`, `k`) followed by `length * k * 4` int32 bytes and
+  `length * k * 4` float32 bytes.
+  """
+  k = int(k)
+  length = int(length)
+  if k < 0 or length < 0:
+    raise ValueError(f"Invalid top-K blob dimensions: length={length}, k={k}")
+  expected = length * k * 4
+  if len(ids_bytes) != expected or len(lps_bytes) != expected:
+    raise ValueError(f"Expected {expected} bytes each for length={length}, k={k}; got {len(ids_bytes)} and {len(lps_bytes)}")
+  return _TOPK_BLOB_HEADER.pack(length, k) + ids_bytes + lps_bytes
+
+
+def unpack_topk_blob(raw: bytes) -> tuple[bytes, bytes, int, int]:
+  """Unpack a binary top-K blob into `(ids_bytes, lps_bytes, k, length)`."""
+  if len(raw) < _TOPK_BLOB_HEADER.size:
+    raise ValueError(f"Truncated top-K blob ({len(raw)} bytes)")
+  length, k = _TOPK_BLOB_HEADER.unpack_from(raw, 0)
+  expected = length * k * 4
+  if len(raw) != _TOPK_BLOB_HEADER.size + 2 * expected:
+    raise ValueError(f"Corrupted top-K blob: expected {_TOPK_BLOB_HEADER.size + 2 * expected} bytes for ({length}, {k}), got {len(raw)}")
+  ids_start = _TOPK_BLOB_HEADER.size
+  lps_start = ids_start + expected
+  return raw[ids_start:lps_start], raw[lps_start:], k, length
+
+
+def put_local_topk_blob(sequence_id: str, blob: bytes) -> None:
+  """Store a top-K blob in the bounded process-local LRU cache (for single-process mode)."""
+  global _LOCAL_TOPK_BYTES
+  validate_sequence_id(sequence_id)
+  if len(blob) > TOPK_CACHE_MAX_BYTES:
+    return
+  with _LOCAL_TOPK_LOCK:
+    old = _LOCAL_TOPK_CACHE.pop(sequence_id, None)
+    if old is not None:
+      _LOCAL_TOPK_BYTES -= len(old)
+    _LOCAL_TOPK_CACHE[sequence_id] = blob
+    _LOCAL_TOPK_BYTES += len(blob)
+    while len(_LOCAL_TOPK_CACHE) > LOCAL_TOPK_CACHE_MAX or _LOCAL_TOPK_BYTES > TOPK_CACHE_MAX_BYTES:
+      _, evicted = _LOCAL_TOPK_CACHE.popitem(last=False)
+      _LOCAL_TOPK_BYTES -= len(evicted)
+
+
+def get_local_topk_blob(sequence_id: str, *, consume: bool = False) -> bytes | None:
+  """Fetch a top-K blob from the process-local cache, or None on miss."""
+  global _LOCAL_TOPK_BYTES
+  validate_sequence_id(sequence_id)
+  with _LOCAL_TOPK_LOCK:
+    if consume:
+      blob = _LOCAL_TOPK_CACHE.pop(sequence_id, None)
+      if blob is not None:
+        _LOCAL_TOPK_BYTES -= len(blob)
+      return blob
+    blob = _LOCAL_TOPK_CACHE.get(sequence_id)
+    if blob is not None:
+      _LOCAL_TOPK_CACHE.move_to_end(sequence_id)
+    return blob
+
+
+def extract_topk_blobs_for_redis(request_id: str, result: dict[str, Any]) -> tuple[dict[str, Any], list[tuple[str, bytes]]]:
+  """Strip per-sequence top-K arrays from `result` and return `(stripped_result, [(sequence_id, blob), ...])`.
+
+  Sequence IDs match `api_server.sample_sequence_ids(request_id, num_samples)` (`f"{request_id}:{index}"`).
+  Empty sequences (`length <= 0` or `k <= 0`) do NOT get `topk_sequence_id` stamped and emit no blob.
+  """
+  compacted = compact_sample_result(result)
+  sequences = compacted.get("sequences")
+  if not isinstance(sequences, list):
+    return compacted, []
+  blobs: list[tuple[str, bytes]] = []
+  new_seqs: list[Any] = []
+  stripped_any = False
+  for index, seq in enumerate(sequences):
+    if isinstance(seq, dict):
+      unpacked = unpack_topk_b64(seq)
+      if unpacked is not None:
+        ids_bytes, lps_bytes, k, length = unpacked
+        entry = {key: val for key, val in seq.items() if key not in ("topk_token_ids_b64", "topk_logprobs_b64", "topk_logprobs")}
+        if length > 0 and k > 0:
+          seq_id = validate_sequence_id(f"{request_id}:{index}")
+          blobs.append((seq_id, pack_topk_blob(ids_bytes, lps_bytes, k, length)))
+          entry["topk_sequence_id"] = seq_id
+          entry["topk_k"] = k
+          entry["topk_length"] = length
+        new_seqs.append(entry)
+        stripped_any = True
+        continue
+    new_seqs.append(seq)
+  if not stripped_any:
+    return compacted, []
+  out = dict(compacted)
+  out["sequences"] = new_seqs
+  return out, blobs
 
 
 def _array_to_le_bytes(code: str, values: Sequence[Any]) -> bytes:
@@ -199,8 +339,18 @@ def entry_record(entry_id: str, fields: dict[str, str]) -> dict[str, Any]:
 
 
 class SamplingStore:
-  def __init__(self, client: redis.Redis):
+  def __init__(self, client: redis.Redis, topk_redis: redis.Redis | None = None):
     self.redis = client
+    self._topk_redis = topk_redis
+
+  def _get_topk_redis(self) -> redis.Redis | None:
+    if self._topk_redis is not None:
+      return self._topk_redis
+    url = topk_redis_url()
+    if not url:
+      return None
+    self._topk_redis = redis.Redis.from_url(url, decode_responses=False)
+    return self._topk_redis
 
   async def accept(self, record: dict[str, Any]) -> str:
     """The new request's id, or the id already stored under its idempotency key."""
@@ -234,7 +384,24 @@ class SamplingStore:
     """Save the first final result and drop the pending entry. False if it already has one. A saved result is recorded
     as a sample its client got, started at started_at, or when the request was accepted."""
     stream, future, entry_id = stream_key(record["pool"]), future_key(record["request_id"]), record["entry_id"]
-    payload = json.dumps(compact_sample_result(result))
+    topk_blobs: list[tuple[str, bytes]] = []
+    if record.get("record_stability_info"):
+      stripped, topk_blobs = extract_topk_blobs_for_redis(record["request_id"], result)
+      payload = json.dumps(stripped)
+    else:
+      payload = json.dumps(compact_sample_result(result))
+
+    if topk_blobs:
+      cache = self._get_topk_redis()
+      if cache is None:
+        raise RuntimeError(
+          "record_stability_info requires OPEN_RL_TOPK_REDIS_URL to be configured (refusing to write top-K blobs to control-plane Redis)"
+        )
+      ttl = int(os.getenv("OPEN_RL_TOPK_CACHE_TTL_SECONDS", str(TOPK_CACHE_TTL_SECONDS)))
+      async with cache.pipeline(transaction=False) as topk_pipe:
+        for seq_id, blob in topk_blobs:
+          topk_pipe.set(topk_cache_key(seq_id), blob, ex=ttl)
+        await topk_pipe.execute()
 
     async def save(pipe) -> bool:
       if not await pipe.xrange(stream, entry_id, entry_id):

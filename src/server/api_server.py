@@ -38,7 +38,7 @@ from server.model_metadata import (
 )
 from server.observability.router import router
 from server.sampling_dispatcher import SAMPLE_DEADLINE_SECONDS
-from server.sampling_store import SamplingStore, decode_topk_rows
+from server.sampling_store import SamplingStore, decode_topk_rows, topk_redis_url
 from server.session_registry import SessionRegistry
 from server.store import get_state_store, get_store
 from server.vllm_options import split_stop
@@ -459,6 +459,7 @@ class AsampleRequest(BaseModel):
   prompt_logprobs: bool = Field(default=False, validation_alias=AliasChoices("prompt_logprobs", "include_prompt_logprobs"))
   topk_sample_logprobs: int = Field(default=0, ge=0, le=1024)
   topk_prompt_logprobs: int = Field(default=0, ge=0, le=0)
+  record_stability_info: bool = False
   model_id: str | None = None
   sampling_session_id: str | None = None
   seq_id: int | None = None
@@ -1523,6 +1524,11 @@ async def accept_pool_sample(req: AsampleRequest, prompt: list[int]) -> str:
       raise HTTPException(status_code=400, detail=f"No saved LoRA sampler weights for {ref}")
   pool = meta.pool(lookup_id)
 
+  if req.record_stability_info and not topk_redis_url():
+    raise HTTPException(
+      status_code=400,
+      detail="record_stability_info requires OPEN_RL_TOPK_REDIS_URL to be configured",
+    )
   params = req.sampling_params
   stop, stop_token_ids = split_stop(params.stop)
   return await SamplingStore(store.redis).accept(
@@ -1537,6 +1543,7 @@ async def accept_pool_sample(req: AsampleRequest, prompt: list[int]) -> str:
       "sampling_params": {"n": req.num_samples, **params.model_dump(exclude={"stop"}), "stop": stop or [], "stop_token_ids": stop_token_ids or []},
       "include_prompt_logprobs": req.prompt_logprobs,
       "topk_sample_logprobs": req.topk_sample_logprobs,
+      "record_stability_info": req.record_stability_info,
     }
   )
 
@@ -1553,6 +1560,11 @@ async def asample(req: AsampleRequest):
   lookup_id = base_model_id or model_id
 
   if get_sampler_backend() == "torch":
+    if req.record_stability_info and os.getenv("REDIS_URL") and not topk_redis_url():
+      raise HTTPException(
+        status_code=400,
+        detail="record_stability_info requires OPEN_RL_TOPK_REDIS_URL to be configured",
+      )
     req_id = await enqueue(
       commands.Sample(
         request_id=new_request_id(),
@@ -1565,6 +1577,7 @@ async def asample(req: AsampleRequest):
         num_samples=num_samples,
         prompt_logprobs=req.prompt_logprobs,
         topk_sample_logprobs=req.topk_sample_logprobs,
+        record_stability_info=req.record_stability_info,
       )
     )
     return {"request_id": req_id, "sample_sequence_ids": sample_sequence_ids(req_id, num_samples)}

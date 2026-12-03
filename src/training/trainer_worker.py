@@ -2,6 +2,8 @@
 
 import math
 import os
+import sys
+from array import array
 from typing import Any
 
 import torch
@@ -9,6 +11,16 @@ from torch.utils.checkpoint import checkpoint
 from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
 from server import telemetry
+from server.sampling_store import (
+  TOPK_MASK_LOGPROB,
+  TOPK_MGET_BATCH_SIZE,
+  get_local_topk_blob,
+  topk_cache_key,
+  topk_delete_on_consume,
+  topk_redis_url,
+  unpack_topk_blob,
+  validate_sequence_id,
+)
 from training import losses
 from training.distributed import local_rank
 from training.types import Datum
@@ -84,6 +96,8 @@ class BaseTrainerWorker:
     self.last_token_budget: int | None = None
     # What the last save moved, for the op record: a sparse delta's density and size, or empty for a full checkpoint.
     self.last_save_metrics: dict[str, float] = {}
+    self._topk_redis: Any = None
+    self._topk_blob_loader: Any = None
 
     if torch.cuda.is_available():
       self.device = torch.device("cuda", local_rank())
@@ -419,55 +433,192 @@ class BaseTrainerWorker:
 
     return target_token_ids, weights, lengths
 
+  def _load_topk_blobs(self, sequence_ids: list[str]) -> dict[str, bytes]:
+    """Fetch top-K binary blobs from the dedicated cache Redis (OPEN_RL_TOPK_REDIS_URL) or local cache."""
+    if not sequence_ids:
+      return {}
+    unique_ids = list(dict.fromkeys(validate_sequence_id(sid) for sid in sequence_ids))
+    if self._topk_blob_loader is not None:
+      return self._topk_blob_loader(unique_ids)
+
+    consume = topk_delete_on_consume()
+    cache_url = topk_redis_url()
+    if cache_url:
+      if self._topk_redis is None:
+        import redis as sync_redis
+
+        self._topk_redis = sync_redis.Redis.from_url(cache_url, decode_responses=False)
+      batch_size = max(1, int(os.getenv("OPEN_RL_TOPK_MGET_BATCH_SIZE", str(TOPK_MGET_BATCH_SIZE))))
+      out: dict[str, bytes] = {}
+      fetched_keys: list[str] = []
+      for start in range(0, len(unique_ids), batch_size):
+        chunk_ids = unique_ids[start : start + batch_size]
+        keys = [topk_cache_key(sid) for sid in chunk_ids]
+        values = self._topk_redis.mget(keys)
+        for sid, key, raw in zip(chunk_ids, keys, values, strict=True):
+          if raw is not None:
+            out[sid] = bytes(raw)
+            fetched_keys.append(key)
+      if consume and fetched_keys:
+        for start in range(0, len(fetched_keys), batch_size):
+          self._topk_redis.delete(*fetched_keys[start : start + batch_size])
+      return out
+
+    out = {}
+    for sid in unique_ids:
+      raw = get_local_topk_blob(sid, consume=consume)
+      if raw is not None:
+        out[sid] = raw
+    return out
+
+  def _unpack_blob_tensors(self, raw: bytes) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+    ids_bytes, lps_bytes, k, length = unpack_topk_blob(raw)
+    if length == 0 or k == 0:
+      return (
+        torch.zeros((0, k), dtype=torch.long, device=self.device),
+        torch.full((0, k), TOPK_MASK_LOGPROB, dtype=torch.float32, device=self.device),
+        k,
+        0,
+      )
+    ids_arr = array("i")
+    ids_arr.frombytes(ids_bytes)
+    lps_arr = array("f")
+    lps_arr.frombytes(lps_bytes)
+    if sys.byteorder != "little":
+      ids_arr.byteswap()
+      lps_arr.byteswap()
+    ids_t = torch.tensor(ids_arr, dtype=torch.long, device=self.device).reshape(length, k)
+    lps_t = torch.tensor(lps_arr, dtype=torch.float32, device=self.device).reshape(length, k)
+    return ids_t, lps_t, k, length
+
   def pad_topk_inputs(
     self,
     data: list[Datum],
     lengths: list[int],
     weights: torch.Tensor,
   ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return `(topk_token_ids [B, max_len, K], topk_logprobs [B, max_len, K])` for Score Centering."""
+    """Return `(topk_token_ids [B, max_len, K], topk_logprobs [B, max_len, K])` for Score Centering.
+
+    Supports inline `topk_token_ids`/`topk_logprobs` tensors as well as server-cached top-K blobs
+    referenced via Tinker 0.41.0 `loss_fn_input_spans` or `topk_sequence_id`.
+    """
     batch_size = len(data)
     max_len = max(lengths)
-    parsed: list[tuple[torch.Tensor, torch.Tensor, int]] = []
+
+    # Pass 1: validate every datum and collect all cache sequence IDs upfront.
+    inline_entries: dict[int, tuple[torch.Tensor, torch.Tensor, int]] = {}
+    span_entries: dict[int, list[tuple[str, int, int, int]]] = {}
+    seq_id_entries: dict[int, tuple[str, int]] = {}
+    needed_seq_ids: list[str] = []
     max_k = 0
+
     for row, datum in enumerate(data):
+      length = lengths[row]
       ids_td = datum.loss_fn_inputs.get("topk_token_ids")
       lps_td = datum.loss_fn_inputs.get("topk_logprobs")
-      if ids_td is None or lps_td is None:
-        raise ValueError("Score Centering requires 'topk_token_ids' and 'topk_logprobs' in loss_fn_inputs")
-      length = lengths[row]
-      if ids_td.shape is not None:
-        if len(ids_td.shape) != 2:
-          raise ValueError(f"topk_token_ids must be 2D [T, K], got shape {ids_td.shape}")
-        t_rows, k = int(ids_td.shape[0]), int(ids_td.shape[1])
-      elif length > 0 and len(ids_td.data) % length == 0:
-        t_rows, k = length, len(ids_td.data) // length
+      if ids_td is not None or lps_td is not None:
+        if ids_td is None or lps_td is None:
+          raise ValueError("Score Centering requires both 'topk_token_ids' and 'topk_logprobs' in loss_fn_inputs")
+        if ids_td.shape is not None:
+          if len(ids_td.shape) != 2:
+            raise ValueError(f"topk_token_ids must be 2D [T, K], got shape {ids_td.shape}")
+          t_rows, k = int(ids_td.shape[0]), int(ids_td.shape[1])
+        elif length > 0 and len(ids_td.data) % length == 0:
+          t_rows, k = length, len(ids_td.data) // length
+        else:
+          raise ValueError(f"Cannot infer [T, K] shape for topk_token_ids with {len(ids_td.data)} elements and length {length}")
+        if lps_td.shape is not None and (len(lps_td.shape) != 2 or int(lps_td.shape[0]) != t_rows or int(lps_td.shape[1]) != k):
+          raise ValueError(f"topk_logprobs shape {lps_td.shape} does not match topk_token_ids shape [{t_rows}, {k}]")
+        if len(ids_td.data) != t_rows * k or len(lps_td.data) != t_rows * k:
+          raise ValueError(f"topk tensor element count mismatch for shape [{t_rows}, {k}]")
+        if t_rows > length:
+          raise ValueError(f"topk_token_ids has {t_rows} rows, exceeding sequence length {length}")
+        ids_t = torch.tensor(ids_td.data, dtype=torch.long, device=self.device).reshape(t_rows, k)
+        lps_t = torch.tensor(lps_td.data, dtype=torch.float32, device=self.device).reshape(t_rows, k)
+        inline_entries[row] = (ids_t, lps_t, k)
+        max_k = max(max_k, k)
+      elif datum.loss_fn_input_spans is not None:
+        if not isinstance(datum.loss_fn_input_spans, list) or not datum.loss_fn_input_spans:
+          raise ValueError("loss_fn_input_spans must be a non-empty list of provenance spans")
+        cursor = 0
+        row_spans: list[tuple[str, int, int, int]] = []
+        for span in datum.loss_fn_input_spans:
+          if not isinstance(span, dict):
+            raise ValueError(f"Invalid provenance span: {span!r}")
+          span_type = span.get("type")
+          if span_type not in ("sampled_tokens", "prompt_tokens"):
+            raise ValueError(f"Unknown provenance span type: {span_type!r}")
+          span_len = int(span.get("length", -1))
+          span_off = int(span.get("offset", -1))
+          if span_len < 0 or span_off < 0:
+            raise ValueError(f"Provenance span offset ({span_off}) and length ({span_len}) must be >= 0")
+          if cursor + span_len > length:
+            raise ValueError(f"loss_fn_input_spans total length ({cursor + span_len}) exceeds sequence length ({length})")
+          if span_type == "sampled_tokens" and span_len > 0:
+            seq_id = span.get("sequence_id")
+            if not isinstance(seq_id, str) or not seq_id:
+              raise ValueError("sampled_tokens provenance span requires a non-empty sequence_id")
+            validate_sequence_id(seq_id)
+            row_spans.append((seq_id, span_off, span_len, cursor))
+            needed_seq_ids.append(seq_id)
+          cursor += span_len
+        span_entries[row] = row_spans
+      elif datum.topk_sequence_id is not None:
+        seq_id = validate_sequence_id(datum.topk_sequence_id)
+        if datum.topk_offset < 0:
+          raise ValueError(f"topk_offset must be >= 0, got {datum.topk_offset}")
+        seq_id_entries[row] = (seq_id, int(datum.topk_offset))
+        needed_seq_ids.append(seq_id)
       else:
-        raise ValueError(f"Cannot infer [T, K] shape for topk_token_ids with {len(ids_td.data)} elements and length {length}")
-      if lps_td.shape is not None and (len(lps_td.shape) != 2 or int(lps_td.shape[0]) != t_rows or int(lps_td.shape[1]) != k):
-        raise ValueError(f"topk_logprobs shape {lps_td.shape} does not match topk_token_ids shape [{t_rows}, {k}]")
-      if len(ids_td.data) != t_rows * k or len(lps_td.data) != t_rows * k:
-        raise ValueError(f"topk tensor element count mismatch for shape [{t_rows}, {k}]")
-      if t_rows > length:
-        raise ValueError(f"topk_token_ids has {t_rows} rows, exceeding sequence length {length}")
-      ids_t = torch.tensor(ids_td.data, dtype=torch.long, device=self.device).reshape(t_rows, k)
-      lps_t = torch.tensor(lps_td.data, dtype=torch.float32, device=self.device).reshape(t_rows, k)
-      parsed.append((ids_t, lps_t, k))
-      max_k = max(max_k, k)
+        raise ValueError("Score Centering requires inline 'topk_token_ids'/'topk_logprobs' or 'loss_fn_input_spans'/'topk_sequence_id'")
+
+    # Fetch and unpack any cached blobs in one batched pass.
+    unpacked_blobs: dict[str, tuple[torch.Tensor, torch.Tensor, int, int]] = {}
+    if needed_seq_ids:
+      raw_blobs = self._load_topk_blobs(needed_seq_ids)
+      for seq_id in dict.fromkeys(needed_seq_ids):
+        raw = raw_blobs.get(seq_id)
+        if raw is None:
+          raise ValueError(f"Missing top-K cache entry for sequence_id={seq_id!r}")
+        ids_t, lps_t, k, blob_len = self._unpack_blob_tensors(raw)
+        unpacked_blobs[seq_id] = (ids_t, lps_t, k, blob_len)
+        max_k = max(max_k, k)
 
     if max_k == 0:
       raise ValueError("Score Centering requires top-K width K > 0")
 
+    # Pass 2: assemble padded [B, max_len, max_k] tensors.
     padded_ids = torch.zeros((batch_size, max_len, max_k), dtype=torch.long, device=self.device)
-    padded_lps = torch.full((batch_size, max_len, max_k), -99999.0, dtype=torch.float32, device=self.device)
-    for row, (ids_t, lps_t, k) in enumerate(parsed):
-      t_rows = ids_t.shape[0]
-      if t_rows == 0 or k == 0:
-        continue
-      # Right-align if top-K was provided only for the completion suffix (t_rows < length).
-      offset = lengths[row] - t_rows if t_rows < lengths[row] else 0
-      padded_ids[row, offset : offset + t_rows, :k] = ids_t
-      padded_lps[row, offset : offset + t_rows, :k] = lps_t
+    padded_lps = torch.full((batch_size, max_len, max_k), TOPK_MASK_LOGPROB, dtype=torch.float32, device=self.device)
+    for row in range(batch_size):
+      length = lengths[row]
+      if row in inline_entries:
+        ids_t, lps_t, k = inline_entries[row]
+        t_rows = ids_t.shape[0]
+        if t_rows == 0 or k == 0:
+          continue
+        offset = length - t_rows if t_rows < length else 0
+        padded_ids[row, offset : offset + t_rows, :k] = ids_t
+        padded_lps[row, offset : offset + t_rows, :k] = lps_t
+      elif row in span_entries:
+        for seq_id, span_off, span_len, start_pos in span_entries[row]:
+          ids_t, lps_t, k, blob_len = unpacked_blobs[seq_id]
+          if span_off + span_len > blob_len:
+            raise ValueError(f"Provenance span [{span_off}:{span_off + span_len}) exceeds cached top-K length {blob_len} for sequence_id={seq_id!r}")
+          padded_ids[row, start_pos : start_pos + span_len, :k] = ids_t[span_off : span_off + span_len]
+          padded_lps[row, start_pos : start_pos + span_len, :k] = lps_t[span_off : span_off + span_len]
+      elif row in seq_id_entries:
+        seq_id, seq_off = seq_id_entries[row]
+        ids_t, lps_t, k, blob_len = unpacked_blobs[seq_id]
+        if seq_off > blob_len:
+          raise ValueError(f"topk_offset {seq_off} exceeds cached top-K length {blob_len} for sequence_id={seq_id!r}")
+        t_rows = blob_len - seq_off
+        if t_rows > length:
+          raise ValueError(f"Cached top-K for {seq_id!r} has {t_rows} rows, exceeding sequence length {length}")
+        if t_rows > 0 and k > 0:
+          offset = length - t_rows if t_rows < length else 0
+          padded_ids[row, offset : offset + t_rows, :k] = ids_t[seq_off:blob_len]
+          padded_lps[row, offset : offset + t_rows, :k] = lps_t[seq_off:blob_len]
     return padded_ids, padded_lps
 
   def compute_target_logprobs(

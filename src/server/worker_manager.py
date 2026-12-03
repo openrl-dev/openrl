@@ -17,6 +17,7 @@ from accel_timeslicer.workload import TRAINER_TIME_SLICE_GROUP, workload_job_id
 from server.estimator import footprint
 from server.model_metadata import TrainingModelMetadata, decode_model_metadata, runtime_name
 from server.sampling_dispatcher import tmp_root
+from server.sampling_store import TOPK_CACHE_ENV
 from server.store import get_state_store
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
@@ -93,6 +94,9 @@ def worker_env(meta: TrainingModelMetadata, base_model: str, runtime: str, is_lo
     "OPEN_RL_ACCELERATOR_MEMORY": str(footprint(base_model, meta.fine_tuning_type, role).accelerator_bytes),
   }
   env["OPEN_RL_WEIGHT_SYNC_STRATEGY"] = meta.weight_sync_config.strategy
+  for name in TOPK_CACHE_ENV:
+    if value := os.getenv(name):
+      env[name] = value
   if role == "trainer":
     env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     if meta.trainer_backend == "automodel":
