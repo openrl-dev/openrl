@@ -39,6 +39,7 @@ from server.accelerators import PodSpec, pod_spec
 from server.estimator import Footprint, footprint
 from server.lora_snapshots import snapshot_root
 from server.sampling_dispatcher import revision_file, tmp_root
+from server.sampling_store import TOPK_CACHE_ENV
 from server.store import get_state_store
 from server.vllm_options import ENGINE_ENV, SAMPLER_PORT
 from server.worker_manager import (
@@ -299,7 +300,7 @@ def dispatcher_body(pool: str, owner: str) -> dict[str, Any]:
     {"name": "OPEN_RL_SAMPLER_POOL", "value": pool},
     downward("OPEN_RL_WORKER_NAMESPACE", "metadata.namespace"),
   ]
-  for name in ("OPEN_RL_DISPATCH_CONCURRENCY", "OPEN_RL_SAMPLE_DEADLINE_SECONDS"):
+  for name in ("OPEN_RL_DISPATCH_CONCURRENCY", "OPEN_RL_SAMPLE_DEADLINE_SECONDS", *TOPK_CACHE_ENV):
     if value := os.getenv(name):
       env.append({"name": name, "value": value})
   # Requests near the pod's peaks in a 23-job B200 run (dispatcher 0.2 cores and 145 MiB, Envoy 0.04 and 47, EPP 0.24 and

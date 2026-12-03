@@ -71,6 +71,7 @@ class Sample(Command):
   top_k: int = -1
   prompt_logprobs: bool = False
   topk_sample_logprobs: int = 0
+  record_stability_info: bool = False
 
 
 class SaveState(Command):
@@ -153,4 +154,6 @@ def wire(command: Command) -> dict[str, Any]:
       raw.pop("top_k", None)
     if raw.get("topk_sample_logprobs") == 0:
       raw.pop("topk_sample_logprobs", None)
+    if not raw.get("record_stability_info"):
+      raw.pop("record_stability_info", None)
   return {**envelope, "payload": raw}
