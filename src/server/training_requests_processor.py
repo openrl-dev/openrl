@@ -467,6 +467,13 @@ def build_worker(is_lora: bool) -> TrainingWorker:
     from training.automodel_worker import AutomodelTrainingWorker
 
     return AutomodelTrainingWorker()
+  if os.getenv("OPEN_RL_TRAINER_BACKEND") == "torchtitan":
+    # torchtitan lives only in the torchtitan image, so import it there.
+    from training.torchtitan_fft_worker import TorchTitanFFTTrainingWorker
+
+    if is_lora:
+      raise ValueError("The torchtitan trainer supports full fine-tuning only")
+    return TorchTitanFFTTrainingWorker()
   return LoraTrainingWorker() if is_lora else FFTTrainingWorker()
 
 

@@ -271,7 +271,8 @@ class Settings(BaseModel):
   )
   trainer_backend: Annotated[str, AfterValidator(parse_trainer_backend)] = Field(
     default="pytorch",
-    description="The trainer the model runs on: pytorch, automodel (LoRA only), or an image like ghcr.io/org/trainer:tag that runs its own trainer.",
+    description="The trainer the model runs on: pytorch, automodel (LoRA only), torchtitan (full fine-tuning on several TPU chips), "
+    "or an image like ghcr.io/org/trainer:tag that runs its own trainer.",
   )
   trainer_accel_prefs: Annotated[Accelerator, BeforeValidator(parse_accelerator)] = Field(
     default="gpu",
@@ -584,8 +585,9 @@ async def _extract_and_persist_model_metadata(
   weight_sync = settings.weight_sync or "delta"
   # A TPU sampler holds its linear weights transposed, so sparse patches in
   # checkpoint coordinates cannot apply; it reloads full checkpoints instead.
-  if fine_tuning_type == "full" and settings.sampler_accel_prefs == "tpu" and weight_sync != "full":
-    print(f"[API_SERVER] weight sync {weight_sync} -> full: a TPU sampler reloads full checkpoints")
+  # The torchtitan trainer holds only a shard of each weight per chip and writes full checkpoints.
+  if fine_tuning_type == "full" and (settings.sampler_accel_prefs == "tpu" or settings.trainer_backend == "torchtitan") and weight_sync != "full":
+    print(f"[API_SERVER] weight sync {weight_sync} -> full: a TPU sampler or a torchtitan trainer uses full checkpoints")
     weight_sync = "full"
   weight_sync_cfg = WeightSyncConfig(strategy=weight_sync)
   # Nothing parks an exclusive trainer, so it stays on the GPU.
@@ -602,9 +604,14 @@ async def _extract_and_persist_model_metadata(
     raise ValueError("A trainer image needs a server that launches workers as pods")
   if settings.trainer_backend == "automodel" and fine_tuning_type != "lora":
     raise ValueError("The automodel trainer supports LoRA only")
-  check_supported(fine_tuning_type, settings.trainer_backend, settings.trainer_accel_prefs, settings.sampler_accel_prefs, settings.exclusive)
-  if settings.trainer_device_count > 1 and settings.trainer_backend != "automodel":
-    raise ValueError("openrl.trainer_device_count above 1 needs openrl.trainer_backend=automodel")
+  if settings.trainer_backend == "torchtitan" and fine_tuning_type != "full":
+    raise ValueError("The torchtitan trainer supports full fine-tuning only")
+  trainer, sampler = settings.trainer_accel_prefs, settings.sampler_accel_prefs
+  check_supported(fine_tuning_type, settings.trainer_backend, trainer, sampler, settings.exclusive, settings.trainer_device_count)
+  if settings.trainer_device_count > 1 and settings.trainer_backend not in ("automodel", "torchtitan"):
+    raise ValueError("openrl.trainer_device_count above 1 needs openrl.trainer_backend=automodel or torchtitan")
+  if settings.trainer_cp > 1 and settings.trainer_backend != "automodel":
+    raise ValueError("openrl.trainer_cp above 1 needs openrl.trainer_backend=automodel")
   if settings.trainer_device_count > 1 and isinstance(worker_manager, LocalWorkerManager):
     raise ValueError("openrl.trainer_device_count above 1 needs a server that launches workers as pods")
   if settings.trainer_device_count % settings.trainer_cp:

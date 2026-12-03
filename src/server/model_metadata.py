@@ -78,6 +78,11 @@ class TrainingModelMetadata(BaseModel):
     trainer is sized for its job, so it serves only that job."""
     return self.fine_tuning_type == "lora" and not self.exclusive and self.trainer_device_count == 1
 
+  def trainer_shards(self) -> int:
+    """How many devices split the trainer's weights, gradients and optimizer state. The torchtitan trainer shards
+    them over all its chips; any other trainer holds a whole replica on each device."""
+    return self.trainer_device_count if self.trainer_backend == "torchtitan" else 1
+
   def accelerator_for(self, role: str) -> Accelerator:
     """The accelerator a role's workers run on."""
     return self.trainer_accel_prefs if role == "trainer" else self.sampler_accel_prefs

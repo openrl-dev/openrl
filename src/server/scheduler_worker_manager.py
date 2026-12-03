@@ -135,7 +135,7 @@ def describe_worker(model_id: str, role: str) -> Worker:
   exclusive = not meta.shares_gpu()
   accelerator = meta.accelerator_for(role)
   devices = meta.trainer_device_count if role == "trainer" else 1
-  size = footprint(base_model, meta.fine_tuning_type, role, accelerator)
+  size = footprint(base_model, meta.fine_tuning_type, role, accelerator, meta.trainer_shards() if role == "trainer" else 1)
   # Each torchrun rank is its own process with its own host memory.
   size = replace(size, host_request_bytes=size.host_request_bytes * devices, host_limit_bytes=size.host_limit_bytes * devices)
   return Worker(role, runtime, base_model, is_lora, exclusive, meta, size, pod_spec(accelerator, role), devices, pool=pool)
@@ -173,6 +173,9 @@ def pod_env(worker: Worker) -> list[dict[str, Any]]:
   # shared volume a TPU worker loads what an earlier trainer or sampler compiled for the same shapes.
   if worker.meta.accelerator_for(worker.role) == "tpu":
     values["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] = f"{tmp_dir}/torchtpu-cache"
+  # The launcher checks the node's TPU chip count against it.
+  if torchtitan_trainer(worker):
+    values["OPEN_RL_TRAINER_DEVICE_COUNT"] = str(worker.devices)
   values.update(worker.pod_spec.env)
   # No other worker shares an exclusive worker's GPUs, so it never parks.
   if worker.exclusive:
@@ -186,10 +189,21 @@ def pod_env(worker: Worker) -> list[dict[str, Any]]:
   return env
 
 
+def torchtitan_trainer(worker: Worker) -> bool:
+  return worker.role == "trainer" and worker.meta.trainer_backend == "torchtitan"
+
+
 def worker_container(worker: Worker) -> tuple[str, list[str]]:
   """The image and command. An Automodel trainer, or one from an image the job
   names, runs the python on its image's PATH. Automodel is GPU-only
   (check_supported); a job's image for a TPU trainer must carry torch_tpu."""
+  if torchtitan_trainer(worker):
+    # The torchtitan image is the TPU trainer image plus torchtitan. Its launcher sets up the TPU slice and starts
+    # one rank per chip.
+    image = os.getenv("OPEN_RL_TORCHTITAN_IMAGE")
+    if not image:
+      raise RuntimeError("OPEN_RL_TORCHTITAN_IMAGE is not set, so the API server has no image for a torchtitan trainer")
+    return image, ["uv", "run", "python", "-u", "-m", "training.tpu_launch"]
   if worker.role == "trainer" and worker.meta.trainer_backend != "pytorch":
     image = worker.meta.trainer_image() or os.getenv("OPEN_RL_AUTOMODEL_IMAGE", "ghcr.io/openrl-dev/openrl/automodel:latest")
     if worker.devices > 1:
@@ -235,8 +249,9 @@ def pod_template(worker: Worker) -> dict[str, Any]:
   if configmap := os.getenv(spec.env_configmap_env):
     template["spec"]["containers"][0]["envFrom"] = [{"configMapRef": {"name": configmap}}]
 
-  # NCCL moves data between ranks through /dev/shm, which is 64Mi by default.
-  if worker.devices > 1:
+  # NCCL moves data between ranks through /dev/shm, which is 64Mi by default. A TPU pod mounts its own, and a pod
+  # rejects two volumes of one name.
+  if worker.devices > 1 and not any(mount["mountPath"] == "/dev/shm" for mount in spec.volume_mounts):
     template["spec"]["containers"][0]["volumeMounts"].append({"name": "dshm", "mountPath": "/dev/shm"})
     template["spec"]["volumes"].append({"name": "dshm", "emptyDir": {"medium": "Memory"}})
 
@@ -355,7 +370,8 @@ def network_policy_body(pool: str, owner: str) -> dict[str, Any]:
 
 
 def accelerator_spec(worker: Worker) -> dict[str, Any]:
-  """A torchrun group asks for its devices, each sized for a whole replica."""
+  """A torchrun group asks for its devices at the footprint's per-device size: a whole replica, or the torchtitan
+  trainer's shard."""
   if worker.devices > 1:
     return {"mode": "MultiGPU", "devices": worker.devices, "memory": worker.footprint.accelerator}
   return {"mode": "SingleGPU", "memory": worker.footprint.accelerator}

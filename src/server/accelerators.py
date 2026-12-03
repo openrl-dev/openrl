@@ -19,7 +19,9 @@ def parse_accelerator(value: Any) -> Any:
   return value.strip().lower() if isinstance(value, str) else value
 
 
-def check_supported(fine_tuning_type: FineTuningType, trainer_backend: str, trainer: Accelerator, sampler: Accelerator, exclusive: bool) -> None:
+def check_supported(
+  fine_tuning_type: FineTuningType, trainer_backend: str, trainer: Accelerator, sampler: Accelerator, exclusive: bool, trainer_device_count: int = 1
+) -> None:
   """Refuse a model whose workers could land where they cannot run."""
   # Time slicing parks FFT workers with vLLM sleep mode and CPU offload, which TPU workers lack.
   if fine_tuning_type == "full" and not exclusive and "tpu" in (trainer, sampler):
@@ -27,6 +29,9 @@ def check_supported(fine_tuning_type: FineTuningType, trainer_backend: str, trai
   # A job's own trainer image may run on TPU if it carries torch_tpu.
   if trainer_backend == "automodel" and trainer == "tpu":
     raise ValueError("openrl.trainer_backend=automodel needs a GPU trainer")
+  # torchtitan's TPU stack shards the model over the chips of a node.
+  if trainer_backend == "torchtitan" and not (trainer == "tpu" and trainer_device_count > 1):
+    raise ValueError("openrl.trainer_backend=torchtitan needs a TPU trainer with openrl.trainer_device_count above 1")
 
 
 @dataclass(frozen=True)

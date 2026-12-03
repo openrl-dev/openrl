@@ -83,23 +83,25 @@ def owner_of(model_id: str) -> str:
 def worker_env(meta: TrainingModelMetadata, base_model: str, runtime: str, is_lora: bool, role: str) -> dict[str, str]:
   """The env every worker gets, whichever manager launches it. Time-slice
   identity is the manager's to add."""
+  shards = meta.trainer_shards() if role == "trainer" else 1
   env = {
     "BASE_MODEL": base_model,
     "OPEN_RL_BASE_MODEL": base_model,
     "OPEN_RL_ENABLE_FFT": "false" if is_lora else "true",
     "OPEN_RL_FINE_TUNING_TYPE": "lora" if is_lora else "full",
-    # The device budget this worker was sized for; a sampler derives its
+    # The per-device budget this worker was sized for; a sampler derives its
     # vLLM fraction from it against the device it actually gets.
-    "OPEN_RL_ACCELERATOR_MEMORY": str(footprint(base_model, meta.fine_tuning_type, role, meta.accelerator_for(role)).accelerator_bytes),
+    "OPEN_RL_ACCELERATOR_MEMORY": str(footprint(base_model, meta.fine_tuning_type, role, meta.accelerator_for(role), shards).accelerator_bytes),
   }
   env["OPEN_RL_WEIGHT_SYNC_STRATEGY"] = meta.weight_sync_config.strategy
   if role == "trainer":
     env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-    if meta.trainer_backend == "automodel":
-      env["OPEN_RL_TRAINER_BACKEND"] = "automodel"
+    if meta.trainer_backend in ("automodel", "torchtitan"):
+      env["OPEN_RL_TRAINER_BACKEND"] = meta.trainer_backend
     if meta.trainer_device_count > 1:
-      # FSDP2 needs NCCL; the batch broadcast between ranks goes over gloo.
-      env["OPEN_RL_CONTROL_BACKEND"] = "cpu:gloo,cuda:nccl"
+      # Sharded weights move over the device's own backend; the batch broadcast between ranks goes over gloo.
+      device_backend = "tpu:tpu_dist" if meta.trainer_backend == "torchtitan" else "cuda:nccl"
+      env["OPEN_RL_CONTROL_BACKEND"] = f"cpu:gloo,{device_backend}"
     if meta.trainer_cp > 1:
       env["OPEN_RL_AUTOMODEL_CP"] = str(meta.trainer_cp)
   else:

@@ -48,6 +48,16 @@ def broadcast_object(value: Any = None) -> Any:
   return values[0]
 
 
+def barrier() -> None:
+  """Wait until every rank reaches this point.
+
+  A CPU all-reduce runs on the group's CPU backend (gloo), the same one the object collectives use, whatever the
+  device backend is.
+  """
+  if is_distributed():
+    dist.all_reduce(torch.zeros(1))
+
+
 def close() -> None:
   if dist.is_initialized():
     dist.destroy_process_group()

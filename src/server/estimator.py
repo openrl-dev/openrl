@@ -121,7 +121,9 @@ def sampler_device_bytes(params: int, kv_bytes_per_token: int, kind: str) -> int
   return device + kv_bytes_per_token * SAMPLER_KV_TOKENS
 
 
-def footprint(base_model: str, fine_tuning_type: str, role: str, accelerator: Accelerator = "gpu") -> Footprint:
+def footprint(base_model: str, fine_tuning_type: str, role: str, accelerator: Accelerator = "gpu", trainer_shards: int = 1) -> Footprint:
+  """Device bytes are per device. A trainer sharded over `trainer_shards` devices holds that fraction of its weights,
+  gradients and optimizer state on each, plus the full activation reserve. Host bytes are per process and do not shard."""
   # TPU shares the device formula; the figure only places the worker on a chip.
   model = normalize_model_id(base_model)
   if model not in MODEL_TO_PARAM_COUNT:
@@ -130,7 +132,7 @@ def footprint(base_model: str, fine_tuning_type: str, role: str, accelerator: Ac
   params = MODEL_TO_PARAM_COUNT[model]
   kind = "lora" if fine_tuning_type == "lora" else "full"
   if role == "trainer":
-    device = params * TRAINER_DEVICE_BYTES_PER_PARAM[kind] + TRAINER_DEVICE_RESERVE_BYTES
+    device = params * TRAINER_DEVICE_BYTES_PER_PARAM[kind] // trainer_shards + TRAINER_DEVICE_RESERVE_BYTES
   else:
     device = sampler_device_bytes(params, MODEL_TO_KV_BYTES_PER_TOKEN[model], kind)
   host = params * HOST_BYTES_PER_PARAM[(kind, role)] + HOST_OVERHEAD_BYTES[(accelerator, role)]

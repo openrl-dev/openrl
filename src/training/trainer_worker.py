@@ -2,6 +2,7 @@
 
 import math
 import os
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -13,8 +14,6 @@ from training import losses
 from training.device import resolve_device
 from training.types import Datum
 
-# Position marker for a filler pass, see _run_batches.
-FILLER_DATUM_INDEX = -1
 # Largest share of a training pass that may be padding. Every sequence in a
 # pass is padded to the longest one, so a long sequence added to short ones
 # multiplies the work.
@@ -24,6 +23,20 @@ MAX_PADDING_SHARE = 0.25
 def shard_datum_indices(count: int, shard_rank: int, shard_count: int) -> list[int]:
   """Round-robin datum ownership for one data-parallel rank."""
   return list(range(shard_rank, count, shard_count))
+
+
+@dataclass(frozen=True)
+class TrainingPass:
+  """One forward/backward pass of a rank. None for rows or a width means the pass's own (bucketed) size."""
+
+  # Positions in the request's data, one per row of data.
+  indices: list[int]
+  data: list[Datum]
+  rows: int | None = None
+  input_width: int | None = None
+  target_width: int | None = None
+  # A zero-scaled pass that only keeps backward collectives in step across ranks.
+  filler: bool = False
 
 
 def chunk_target_logprobs(head: torch.nn.Module, softcap: float | None, hidden: torch.Tensor, target_token_ids: torch.Tensor) -> torch.Tensor:
@@ -45,6 +58,8 @@ class BaseTrainerWorker:
   # Whether backward runs collectives that every data-parallel rank must join
   # (FSDP). Such backends need equal pass counts across ranks.
   backward_runs_collectives = False
+  # Whether every data-parallel rank runs the same pass shapes (see aligned_passes).
+  aligned_shapes = False
 
   def __init__(self):
     self.tokenizer: PreTrainedTokenizerBase | None = None
@@ -103,6 +118,55 @@ class BaseTrainerWorker:
   def shard_all_gather_object(self, value: Any) -> list[Any]:
     return [value]
 
+  def loss_scale(self) -> float:
+    """Factor on each real pass's loss before backward. The shard count undoes FSDP's gradient mean."""
+    return float(self.shard_count())
+
+  def plan_passes(self, data: list[Datum], token_budget: int) -> list[TrainingPass]:
+    """This rank's passes over the request.
+
+    By default each rank batches a round-robin shard of the datums on its own.
+    When backward runs collectives, short ranks add filler passes so every rank
+    makes the same number of backward calls.
+    """
+    if self.aligned_shapes:
+      return self.aligned_passes(data, token_budget)
+    shard_count = self.shard_count()
+    local_indices = shard_datum_indices(len(data), self.shard_rank(), shard_count)
+    local_data = [data[idx] for idx in local_indices]
+    passes = [
+      TrainingPass(indices=[local_indices[pos] for pos, _ in batch], data=[datum for _, datum in batch])
+      for batch in self.make_training_batches(local_data, token_budget)
+    ]
+    if shard_count > 1 and self.backward_runs_collectives:
+      filler_passes = self.shard_all_reduce_max(len(passes)) - len(passes)
+      filler = local_data[0] if local_data else data[0]
+      passes.extend([TrainingPass(indices=[], data=[filler], filler=True)] * filler_passes)
+    return passes
+
+  def aligned_passes(self, data: list[Datum], token_budget: int) -> list[TrainingPass]:
+    """Passes cut from one plan over the whole request, the same on every rank.
+
+    Each planned batch is split ``batch[rank::count]`` and padded to the same
+    rows and widths on every rank, so all ranks run identical shapes.
+    """
+    count, rank = self.shard_count(), self.shard_rank()
+    passes = []
+    for batch in self.make_training_batches(data, token_budget * count):
+      mine = batch[rank::count]
+      inputs = [len(d.model_input) for _, d in batch]
+      targets = [min(len(d.model_input), len(d.loss_fn_inputs["target_tokens"].data)) for _, d in batch]
+      passes.append(
+        TrainingPass(
+          indices=[i for i, _ in mine],
+          data=[d for _, d in mine],
+          rows=self.bucket_size(-(-len(batch) // count)),
+          input_width=self.padded_length(inputs),
+          target_width=self.padded_length(targets),
+        )
+      )
+    return passes
+
   def _run_batches(
     self,
     model: PreTrainedModel,
@@ -112,37 +176,30 @@ class BaseTrainerWorker:
     forward_only: bool,
     loss_fn_outputs: list[dict[str, Any] | None],
   ) -> float:
-    """Run every batch, fill ``loss_fn_outputs`` in place, and return the summed loss.
+    """Run this rank's planned passes, fill ``loss_fn_outputs`` in place, and return the summed loss.
 
-    Under data parallelism each rank runs a round-robin shard of the datums and
-    scales its loss by the shard count, which undoes FSDP's gradient mean. When
-    backward runs collectives, short ranks run zero-scaled filler passes so
-    every rank makes the same number of backward calls.
+    Each pass is padded with zero-weight rows to its planned row count (by
+    default its bucketed size) and to its planned widths. Filler passes run
+    with a zero loss scale and add nothing to the loss.
     """
     shard_count = self.shard_count()
-    local_indices = shard_datum_indices(len(data), self.shard_rank(), shard_count)
-    local_data = [data[idx] for idx in local_indices]
     token_budget = self.train_token_budget(model)
-    local_batches = self.make_training_batches(local_data, token_budget)
+    passes = self.plan_passes(data, token_budget)
     if token_budget != self.last_token_budget:
-      print(f"[trainer] token budget per pass: {token_budget or 'one sequence'}; {len(local_data)} sequences in {len(local_batches)} passes")
+      real_passes = [p for p in passes if not p.filler]
+      sequences = sum(len(p.indices) for p in real_passes)
+      print(f"[trainer] token budget per pass: {token_budget or 'one sequence'}; {sequences} sequences in {len(real_passes)} passes")
       self.last_token_budget = token_budget
-    if shard_count > 1 and self.backward_runs_collectives:
-      filler_passes = self.shard_all_reduce_max(len(local_batches)) - len(local_batches)
-      filler = local_data[0] if local_data else data[0]
-      local_batches.extend([[(FILLER_DATUM_INDEX, filler)]] * filler_passes)
 
     total_loss = 0.0
-    for batch in local_batches:
-      batch_positions = [idx for idx, _ in batch]
-      batch_data = [datum for _, datum in batch]
-      is_filler = batch_positions == [FILLER_DATUM_INDEX]
-      batch_indices = [] if is_filler else [local_indices[position] for position in batch_positions]
-      if self.shape_bucketing_enabled():
-        batch_data += [self.padding_datum() for _ in range(self.bucket_size(len(batch_data)) - len(batch_data))]
+    for training_pass in passes:
+      rows = training_pass.rows
+      if rows is None:
+        rows = self.bucket_size(len(training_pass.data)) if self.shape_bucketing_enabled() else len(training_pass.data)
+      batch_data = training_pass.data + [self.padding_datum() for _ in range(rows - len(training_pass.data))]
 
-      input_ids, attention_mask, input_lengths = self.pad_model_inputs(batch_data)
-      target_token_ids, weights, lengths = self.pad_targets_and_weights(batch_data, input_lengths)
+      input_ids, attention_mask, input_lengths = self.pad_model_inputs(batch_data, training_pass.input_width)
+      target_token_ids, weights, lengths = self.pad_targets_and_weights(batch_data, input_lengths, training_pass.target_width)
       width = weights.shape[1]
       target_logprobs = self.compute_target_logprobs(model, input_ids, attention_mask, target_token_ids)
 
@@ -174,12 +231,12 @@ class BaseTrainerWorker:
       per_datum_loss = elementwise_loss.sum(dim=1)
       loss = per_datum_loss.sum()
       if not forward_only:
-        (loss * (0.0 if is_filler else float(shard_count))).backward()
-      if not is_filler:
+        (loss * (0.0 if training_pass.filler else self.loss_scale())).backward()
+      if not training_pass.filler:
         total_loss += loss.item()
 
       detached_logprobs = target_logprobs.detach().cpu()
-      for row, original_idx in enumerate(batch_indices):
+      for row, original_idx in enumerate(training_pass.indices):
         row_len = lengths[row]
         logprobs_list = detached_logprobs[row, :row_len].tolist()
         logprobs_list = [max(l, -9999.0) if not math.isinf(l) else (-9999.0 if l < 0 else 9999.0) for l in logprobs_list]
@@ -187,7 +244,7 @@ class BaseTrainerWorker:
 
     if shard_count > 1:
       total_loss = self.shard_all_reduce_sum(total_loss)
-      for part in self.shard_all_gather_object({idx: loss_fn_outputs[idx] for idx in local_indices}):
+      for part in self.shard_all_gather_object({idx: loss_fn_outputs[idx] for p in passes for idx in p.indices}):
         for idx, output in part.items():
           loss_fn_outputs[idx] = output
     return total_loss
@@ -330,11 +387,12 @@ class BaseTrainerWorker:
   def pad_model_inputs(
     self,
     data: list[Datum],
+    width: int | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
-    """Return input_ids and attention_mask with shape [batch, max_input_len]."""
+    """Return input_ids and attention_mask with shape [batch, width or the padded input length]."""
     pad_token_id = self.tokenizer.pad_token_id if self.tokenizer and self.tokenizer.pad_token_id is not None else 0
     input_lengths = [len(datum.model_input) for datum in data]
-    max_input_len = self.padded_length(input_lengths)
+    max_input_len = width if width is not None else self.padded_length(input_lengths)
 
     input_ids = self.pad_sequences([datum.model_input for datum in data], input_lengths, torch.long, pad_token_id, width=max_input_len)
     mask_rows = [[1] * input_len + [0] * (max_input_len - input_len) for input_len in input_lengths]
@@ -346,12 +404,14 @@ class BaseTrainerWorker:
     self,
     data: list[Datum],
     input_lengths: list[int],
+    width: int | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
-    """Return target_token_ids and weights with shape [batch, max_target_len]."""
+    """Return target_token_ids and weights with shape [batch, width or the padded target length]."""
     batch_size = len(data)
     target_lengths = [len(datum.loss_fn_inputs["target_tokens"].data) for datum in data]
     lengths = [min(input_lengths[row], target_lengths[row]) for row in range(batch_size)]
-    width = self.padded_length(lengths)
+    if width is None:
+      width = self.padded_length(lengths)
     target_token_ids = self.pad_sequences([datum.loss_fn_inputs["target_tokens"].data for datum in data], lengths, torch.long, width=width)
     weight_sequences = [
       datum.loss_fn_inputs["weights"].data if "weights" in datum.loss_fn_inputs else [1.0] * target_lengths[row] for row, datum in enumerate(data)
