@@ -14,7 +14,11 @@ load_state_dict carry the masters with no special case.
 """
 
 import math
+from collections import defaultdict
 from collections.abc import Iterable
+from copy import deepcopy
+from itertools import chain
+from typing import Any
 
 import torch
 
@@ -37,17 +41,78 @@ class MasterWeightAdamW(torch.optim.Optimizer):
     super().__init__(params, {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay})
     self.master_dtype = master_dtype
 
-  def load_state_dict(self, state_dict: dict) -> None:
-    """torch.optim.Optimizer.load_state_dict casts floating state to its
-    parameter's dtype, which would round the masters and moments to bf16.
-    Put the saved tensors back in master_dtype after it."""
-    super().load_state_dict(state_dict)
-    params = [param for group in self.param_groups for param in group["params"]]
-    for index, saved in state_dict["state"].items():
-      param = params[index]
-      for key in ("master", "exp_avg", "exp_avg_sq"):
-        if key in saved:
-          self.state[param][key] = saved[key].to(device=param.device, dtype=self.master_dtype, copy=True)
+  def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+    """Restore optimizer state directly into ``master_dtype`` on each param's device.
+
+    Skips ``super().load_state_dict()`` so floating-point masters and moments are
+    never transiently cast down to the parameter's compute dtype (e.g. bf16) or
+    allocated twice on the accelerator. Keeps ``step`` on CPU to avoid per-param
+    device syncs, maps keys via ``state_dict["param_groups"]``, and backfills
+    missing ``"master"`` tensors when loading a plain ``torch.optim.AdamW`` state.
+    """
+    state_dict = state_dict.copy()
+    for pre_hook in self._optimizer_load_state_dict_pre_hooks.values():
+      hook_result = pre_hook(self, state_dict)
+      if hook_result is not None:
+        state_dict = hook_result
+
+    groups = self.param_groups
+    saved_groups = deepcopy(state_dict["param_groups"])
+    if len(groups) != len(saved_groups):
+      raise ValueError("loaded state dict has a different number of parameter groups")
+    if any(len(g["params"]) != len(sg["params"]) for g, sg in zip(groups, saved_groups, strict=True)):
+      raise ValueError("loaded state dict contains a parameter group that doesn't match the size of optimizer's group")
+
+    id_map = dict(
+      zip(
+        chain.from_iterable(g["params"] for g in saved_groups),
+        chain.from_iterable(g["params"] for g in groups),
+        strict=True,
+      )
+    )
+
+    new_state: defaultdict[torch.nn.Parameter, dict[str, Any]] = defaultdict(dict)
+    for key, saved in state_dict["state"].items():
+      if key not in id_map:
+        new_state[key] = deepcopy(saved)
+        continue
+      param = id_map[key]
+      if not saved:
+        continue
+      restored: dict[str, Any] = {}
+      if "step" in saved:
+        step_val = saved["step"]
+        step_scalar = float(step_val.item()) if isinstance(step_val, torch.Tensor) else float(step_val)
+        restored["step"] = torch.tensor(step_scalar, dtype=torch.float32, device="cpu")
+      else:
+        restored["step"] = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+
+      if "master" in saved:
+        restored["master"] = saved["master"].to(device=param.device, dtype=self.master_dtype, copy=True)
+      else:
+        restored["master"] = param.detach().to(device=param.device, dtype=self.master_dtype, copy=True)
+
+      for moment_key in ("exp_avg", "exp_avg_sq"):
+        if moment_key in saved:
+          restored[moment_key] = saved[moment_key].to(device=param.device, dtype=self.master_dtype, copy=True)
+        else:
+          restored[moment_key] = torch.zeros_like(restored["master"])
+
+      for extra_key, extra_val in saved.items():
+        if extra_key not in restored:
+          restored[extra_key] = extra_val.to(device=param.device, copy=True) if isinstance(extra_val, torch.Tensor) else deepcopy(extra_val)
+      new_state[param] = restored
+
+    param_groups = []
+    for group, saved_group in zip(groups, saved_groups, strict=True):
+      saved_group["params"] = group["params"]
+      if "param_names" in group and "param_names" not in saved_group:
+        saved_group["param_names"] = group["param_names"]
+      param_groups.append(saved_group)
+
+    self.__setstate__({"state": new_state, "param_groups": param_groups})
+    for post_hook in self._optimizer_load_state_dict_post_hooks.values():
+      post_hook(self)
 
   def init_state(self, param: torch.nn.Parameter) -> dict:
     state = self.state[param]
@@ -78,12 +143,13 @@ class MasterWeightAdamW(torch.optim.Optimizer):
         step = state["step"].item()
 
         # The same arithmetic as torch.optim.AdamW's single-tensor path.
-        master.mul_(1 - lr * weight_decay)
+        if weight_decay != 0.0:
+          master.mul_(1 - lr * weight_decay)
         exp_avg.lerp_(grad, 1 - beta1)
         exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1 - beta2)
         bias_correction1 = 1 - beta1**step
         bias_correction2_sqrt = math.sqrt(1 - beta2**step)
-        denom = (exp_avg_sq.sqrt() / bias_correction2_sqrt).add_(eps)
+        denom = exp_avg_sq.sqrt().div_(bias_correction2_sqrt).add_(eps)
         master.addcdiv_(exp_avg, denom, value=-lr / bias_correction1)
 
         param.copy_(master)

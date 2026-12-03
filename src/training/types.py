@@ -45,18 +45,20 @@ class LoraConfig(BaseModel):
   train_unembed: bool = False
 
 
+Dtype = Literal["float32", "bfloat16"]
+DTYPES: tuple[str, ...] = ("float32", "bfloat16")
+
+
 class FFTConfig(BaseModel):
   seed: int | None = None
   cpu_offload: bool = True
   weight_sync_strategy: str | None = None
+  master_dtype: Dtype | None = None
 
 
 FineTuningType = Literal["lora", "full"]
 # Trainers by name. Any other trainer_backend is an image.
 TRAINER_BACKENDS = ("pytorch", "automodel")
-
-Dtype = Literal["float32", "bfloat16"]
-DTYPES: tuple[str, ...] = ("float32", "bfloat16")
 
 
 def check_master_dtype(fine_tuning_type: str, master_dtype: str) -> None:

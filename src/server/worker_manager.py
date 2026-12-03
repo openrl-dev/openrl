@@ -181,6 +181,8 @@ class LocalWorkerManager:
         return
       base_model = base_model_of(meta, runtime)
       env = {**os.environ, **worker_env(meta, base_model, runtime, is_lora, role)}
+      if role == "trainer" and meta.master_dtype is None:
+        env.pop("OPEN_RL_MASTER_DTYPE", None)
       gpus = os.getenv("TRAINER_CUDA_VISIBLE_DEVICES" if role == "trainer" else "SAMPLER_CUDA_VISIBLE_DEVICES")
       if gpus:
         env["CUDA_VISIBLE_DEVICES"] = gpus

@@ -385,7 +385,7 @@ class FineTuningSettingsTest(ApiServerTest):
     meta = self.metadata(self.post("create_model", {"base_model": "m", "session_id": session_id}).json()["request_id"])
     self.assertEqual(meta["fine_tuning_type"], "full")
     self.assertEqual(meta["weight_sync_config"]["strategy"], "full")
-    self.assertEqual(meta["full_config"], {"seed": None, "cpu_offload": False, "weight_sync_strategy": "full"})
+    self.assertEqual(meta["full_config"], {"seed": None, "cpu_offload": False, "weight_sync_strategy": "full", "master_dtype": None})
 
   def test_the_client_log_id_tag_lands_on_the_model(self) -> None:
     session_id = self.post("create_session", {"tags": ["openrl.client_log_id=gsm8k-7"]}).json()["session_id"]

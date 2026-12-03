@@ -585,7 +585,12 @@ async def _extract_and_persist_model_metadata(
   weight_sync_cfg = WeightSyncConfig(strategy=settings.weight_sync or "delta")
   # Nothing parks an exclusive trainer, so it stays on the GPU.
   cpu_offload = settings.fft_cpu_offload if settings.fft_cpu_offload is not None else not settings.exclusive
-  full_config = FFTConfig(seed=settings.fft_seed, cpu_offload=cpu_offload, weight_sync_strategy=weight_sync_cfg.strategy).model_dump()
+  full_config = FFTConfig(
+    seed=settings.fft_seed,
+    cpu_offload=cpu_offload,
+    weight_sync_strategy=weight_sync_cfg.strategy,
+    master_dtype=settings.master_dtype,
+  ).model_dump()
   # Without a worker manager one static runtime serves every model.
   if settings.exclusive and worker_manager is None:
     raise ValueError("openrl.exclusive needs a server that launches workers per model")
@@ -840,6 +845,9 @@ async def lifespan(_: FastAPI):
   task = None
   check_sampler_backend()
   check_lora_jobs_per_runtime()
+  from server.estimator import check_fft_trainer_host_memory
+
+  check_fft_trainer_host_memory()
   # The in-process trainer's records, and the requests this server enqueues, are written from here.
   run_records.start("api_server", worker_record=False)
   if is_fft_enabled() or os.getenv("REDIS_URL") or os.getenv("OPEN_RL_WORKER_MANAGER"):
@@ -1146,6 +1154,7 @@ async def create_model_from_state(req: CreateModelFromStateRequest, request: Req
     state_path=resolved_path,
     restore_optimizer=req.restore_optimizer,
     fine_tuning_type="full" if meta.fine_tuning_type == "full" else "lora",
+    master_dtype=meta.master_dtype if meta.fine_tuning_type == "full" else None,
   )
   req_id = await launch_worker_and_enqueue(command, start_sampler=meta.recipe == "rl") if worker_manager is not None else await enqueue(command)
   return {"request_id": req_id}

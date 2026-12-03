@@ -110,9 +110,9 @@ class FFTTrainingWorker(BaseTrainerWorker):
     eps: float = 1e-12,
     weight_decay: float = 0.0,
   ) -> torch.optim.Optimizer:
-    param_dtype = self.trainable_params[0].dtype if self.trainable_params else (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float32)
-    if self.master_dtype_name == "float32" and param_dtype != torch.float32:
-      print(f"Initializing MasterWeightAdamW (compute={param_dtype}, master=float32) with lr={lr}")
+    has_low_precision = any(p.dtype != torch.float32 for p in self.trainable_params)
+    if self.master_dtype_name == "float32" and has_low_precision:
+      print(f"Initializing MasterWeightAdamW (master=float32) with lr={lr}")
       return MasterWeightAdamW(self.trainable_params, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, master_dtype=torch.float32)
     print(f"Initializing AdamW optimizer for full fine-tuning model with lr={lr}")
     return torch.optim.AdamW(self.trainable_params, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
@@ -123,6 +123,8 @@ class FFTTrainingWorker(BaseTrainerWorker):
       self.cpu_offload = config.cpu_offload
       if hasattr(config, "weight_sync_strategy") and config.weight_sync_strategy:
         self.set_weight_sync_strategy(config.weight_sync_strategy)
+      if config.master_dtype is not None:
+        self.master_dtype_name = config.master_dtype
     self.load_base_model(base_model_name)
     if config is not None and config.seed is not None:
       torch.manual_seed(config.seed)
@@ -367,7 +369,7 @@ class FFTTrainingWorker(BaseTrainerWorker):
       optimizer_path = os.path.join(state_path, "optimizer.pt")
       if os.path.exists(optimizer_path):
         self.optimizer = self.new_optimizer(lr=1e-4)
-        self.optimizer.load_state_dict(torch.load(optimizer_path, map_location=self.device))
+        self.optimizer.load_state_dict(torch.load(optimizer_path, map_location="cpu", weights_only=True))
         print(f"Restored optimizer state from {optimizer_path}")
 
     print(f"Loaded full fine-tuning state from {state_path}")

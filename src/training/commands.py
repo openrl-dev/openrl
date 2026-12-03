@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-from training.types import Datum, FFTConfig, FineTuningType, LoraConfig
+from training.types import Datum, Dtype, FFTConfig, FineTuningType, LoraConfig
 
 SHUTDOWN_REQUEST_ID = "SHUTDOWN_SENTINEL"
 # Rides in trace_context, which workers from before the stamp already accept; they forbid a new field.
@@ -44,6 +44,7 @@ class CreateModelFromState(Command):
   state_path: str
   restore_optimizer: bool = False
   fine_tuning_type: FineTuningType = "lora"
+  master_dtype: Dtype | None = None
 
 
 class ForwardBackward(Command):

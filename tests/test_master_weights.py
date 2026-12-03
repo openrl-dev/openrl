@@ -237,15 +237,17 @@ class WorkerEnvAndSizingTest(unittest.TestCase):
     model = "Qwen/Qwen3-4B"
     params = parameter_count(model)
     assert params is not None
-    with_masters = footprint(model, "full", "trainer", master_dtype="float32")
-    default = footprint(model, "full", "trainer")
-    pure_bf16 = footprint(model, "full", "trainer", master_dtype="bfloat16")
-    self.assertEqual(default, pure_bf16)
-    self.assertEqual(with_masters.accelerator_bytes - default.accelerator_bytes, params * MASTER_WEIGHT_EXTRA_BYTES_PER_PARAM)
-    self.assertEqual(with_masters.host_request_bytes - default.host_request_bytes, params * MASTER_WEIGHT_EXTRA_BYTES_PER_PARAM)
-    # LoRA adapters are too small to count; the sampler holds no masters.
-    self.assertEqual(footprint(model, "lora", "trainer", master_dtype="float32"), footprint(model, "lora", "trainer"))
-    self.assertEqual(footprint(model, "full", "sampler", master_dtype="float32"), footprint(model, "full", "sampler"))
+    with patch.dict(os.environ, {}, clear=False):
+      os.environ.pop("OPEN_RL_FFT_TRAINER_HOST_MEMORY", None)
+      with_masters = footprint(model, "full", "trainer", master_dtype="float32")
+      default = footprint(model, "full", "trainer")
+      pure_bf16 = footprint(model, "full", "trainer", master_dtype="bfloat16")
+      self.assertEqual(default, pure_bf16)
+      self.assertEqual(with_masters.accelerator_bytes - default.accelerator_bytes, params * MASTER_WEIGHT_EXTRA_BYTES_PER_PARAM)
+      self.assertEqual(with_masters.host_request_bytes - default.host_request_bytes, params * MASTER_WEIGHT_EXTRA_BYTES_PER_PARAM)
+      # LoRA adapters are too small to count; the sampler holds no masters.
+      self.assertEqual(footprint(model, "lora", "trainer", master_dtype="float32"), footprint(model, "lora", "trainer"))
+      self.assertEqual(footprint(model, "full", "sampler", master_dtype="float32"), footprint(model, "full", "sampler"))
 
   def test_fft_trainer_host_memory_override(self) -> None:
     with patch.dict(os.environ, {"OPEN_RL_FFT_TRAINER_HOST_MEMORY": "180Gi"}):
@@ -261,11 +263,97 @@ class WorkerEnvAndSizingTest(unittest.TestCase):
       base_model="Qwen/Qwen3-4B", fine_tuning_type="full", master_dtype="float32"
     ).model_dump_json()
     store.kv_store["open_rl:model_meta:fft-default"] = TrainingModelMetadata(base_model="Qwen/Qwen3-4B", fine_tuning_type="full").model_dump_json()
-    with patch("server.worker_manager.get_state_store", return_value=store):
+    with patch.dict(os.environ, {}, clear=False), patch("server.worker_manager.get_state_store", return_value=store):
+      os.environ.pop("OPEN_RL_FFT_TRAINER_HOST_MEMORY", None)
       fp32_worker = describe_worker("fft-fp32", "trainer")
       default_worker = describe_worker("fft-default", "trainer")
     self.assertGreater(fp32_worker.footprint.accelerator_bytes, default_worker.footprint.accelerator_bytes)
     self.assertGreater(fp32_worker.footprint.host_request_bytes, default_worker.footprint.host_request_bytes)
+
+  def test_load_state_dict_non_sequential_keys_and_plain_adamw_backfill(self) -> None:
+    p0 = torch.nn.Parameter(torch.full((4,), 1.0, dtype=torch.bfloat16))
+    p1 = torch.nn.Parameter(torch.full((4,), 2.0, dtype=torch.bfloat16))
+    # Plain torch.optim.AdamW checkpoint with non-sequential param IDs (100, 200) and no "master" key.
+    plain_sd = {
+      "state": {
+        100: {
+          "step": torch.tensor(3.0),
+          "exp_avg": torch.full((4,), 0.1, dtype=torch.bfloat16),
+          "exp_avg_sq": torch.full((4,), 0.01, dtype=torch.bfloat16),
+        },
+        200: {
+          "step": torch.tensor(3.0),
+          "exp_avg": torch.full((4,), 0.2, dtype=torch.bfloat16),
+          "exp_avg_sq": torch.full((4,), 0.04, dtype=torch.bfloat16),
+        },
+      },
+      "param_groups": [{"lr": 1e-3, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.0, "params": [100, 200]}],
+    }
+    opt = MasterWeightAdamW([p0, p1], lr=1e-3, weight_decay=0.0)
+    opt.load_state_dict(plain_sd)
+    for p in (p0, p1):
+      st = opt.state[p]
+      self.assertEqual(st["master"].dtype, torch.float32)
+      self.assertEqual(st["exp_avg"].dtype, torch.float32)
+      self.assertEqual(st["exp_avg_sq"].dtype, torch.float32)
+      self.assertEqual(st["step"].device.type, "cpu")
+    p0.grad = torch.ones_like(p0)
+    p1.grad = torch.ones_like(p1)
+    opt.step()
+    self.assertEqual(opt.state[p0]["step"].item(), 4.0)
+
+  def test_mixed_dtype_model_with_fp32_first_param_uses_master_weight_adamw(self) -> None:
+    worker = FFTTrainingWorker.__new__(FFTTrainingWorker)
+    worker.master_dtype_name = "float32"
+    worker.trainable_params = [
+      torch.nn.Parameter(torch.ones(2, dtype=torch.float32)),
+      torch.nn.Parameter(torch.ones(2, dtype=torch.bfloat16)),
+    ]
+    self.assertIsInstance(worker.new_optimizer(lr=1e-4), MasterWeightAdamW)
+
+  def test_standing_worker_create_model_applies_fft_config_master_dtype(self) -> None:
+    from training.types import FFTConfig
+
+    worker = FFTTrainingWorker.__new__(FFTTrainingWorker)
+    worker.master_dtype_name = "bfloat16"
+    worker.cpu_offload = True
+    with patch.object(worker, "load_base_model"), patch.object(worker, "prepare_model_for_training"):
+      worker.create_model("Qwen/Qwen3-0.6B", "m1", FFTConfig(master_dtype="float32"))
+    self.assertEqual(worker.master_dtype_name, "float32")
+
+  def test_local_worker_manager_strips_ambient_master_dtype_when_unset(self) -> None:
+    from server.worker_manager import LocalWorkerManager
+
+    store = InMemoryStateStore()
+    store.kv_store["open_rl:model_meta:fft-default"] = TrainingModelMetadata(base_model="Qwen/Qwen3-0.6B", fine_tuning_type="full").model_dump_json()
+    captured_env: dict[str, str] = {}
+    with (
+      patch.dict(os.environ, {"REDIS_URL": "redis://localhost:6379", "OPEN_RL_MASTER_DTYPE": "float32"}),
+      patch("server.worker_manager.get_state_store", return_value=store),
+    ):
+      mgr = LocalWorkerManager()
+      with patch.object(mgr, "spawn", side_effect=lambda _r, _rt, _c, env: captured_env.update(env)):
+        mgr.ensure("fft-default", "trainer")
+    self.assertNotIn("OPEN_RL_MASTER_DTYPE", captured_env)
+
+  def test_parse_gib_and_startup_validation(self) -> None:
+    from server.estimator import check_fft_trainer_host_memory, parse_gib
+
+    self.assertEqual(parse_gib("180Gi"), 180 * 1024**3)
+    self.assertEqual(parse_gib("240"), 240 * 1024**3)
+    for bad in ("", "   ", "0", "-10Gi", "nan", "inf", "180GiB", "180gi", "abc"):
+      with self.subTest(bad=bad), self.assertRaises(ValueError):
+        parse_gib(bad)
+    with patch.dict(os.environ, {"OPEN_RL_FFT_TRAINER_HOST_MEMORY": "badGiB"}), self.assertRaises(RuntimeError):
+      check_fft_trainer_host_memory()
+    with patch.dict(os.environ, {"OPEN_RL_FFT_TRAINER_HOST_MEMORY": "180Gi"}):
+      check_fft_trainer_host_memory()
+
+  def test_openrl_status_exposes_master_dtype(self) -> None:
+    from server.openrl_status import settings_of
+
+    meta = TrainingModelMetadata(base_model="Qwen/Qwen3-0.6B", fine_tuning_type="full", master_dtype="float32")
+    self.assertEqual(settings_of(meta)["openrl.master_dtype"], "float32")
 
 
 if __name__ == "__main__":

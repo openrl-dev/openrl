@@ -1,6 +1,7 @@
 """Sizes a worker from its model's parameter count."""
 
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -97,8 +98,34 @@ def gib(n: int) -> str:
 
 
 def parse_gib(value: str) -> int:
-  """'240Gi' or '240' -> bytes."""
-  return int(float(value.strip().removesuffix("Gi")) * GIB)
+  """Parse a positive finite GiB string such as ``'240Gi'`` or ``'240'`` into bytes."""
+  raw = value.strip()
+  if not raw:
+    raise ValueError(f"Invalid GiB memory value {value!r}: must be a positive number with optional 'Gi' suffix")
+  if raw.endswith("Gi"):
+    num_str = raw[:-2].strip()
+  else:
+    num_str = raw
+  try:
+    gib_val = float(num_str)
+  except ValueError as exc:
+    raise ValueError(f"Invalid GiB memory value {value!r}: must be a positive number with optional 'Gi' suffix") from exc
+  if not math.isfinite(gib_val) or gib_val <= 0.0:
+    raise ValueError(f"Invalid GiB memory value {value!r}: must be finite and > 0")
+  return int(gib_val * GIB)
+
+
+def check_fft_trainer_host_memory() -> None:
+  """Validate ``OPEN_RL_FFT_TRAINER_HOST_MEMORY`` eagerly at API server startup."""
+  if "OPEN_RL_FFT_TRAINER_HOST_MEMORY" not in os.environ:
+    return
+  raw = os.environ["OPEN_RL_FFT_TRAINER_HOST_MEMORY"]
+  if raw == "":
+    return
+  try:
+    parse_gib(raw)
+  except ValueError as exc:
+    raise RuntimeError(f"OPEN_RL_FFT_TRAINER_HOST_MEMORY={raw!r} is invalid: {exc}") from exc
 
 
 @dataclass(frozen=True)
