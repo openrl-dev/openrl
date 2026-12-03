@@ -65,7 +65,11 @@ class Sample(Command):
   max_tokens: int = 20
   num_samples: int = 1
   temperature: float = 1.0
+  top_p: float = 1.0
+  top_k: int = -1
   prompt_logprobs: bool = False
+  topk_sample_logprobs: int = 0
+  record_stability_info: bool = False
 
 
 class SaveState(Command):
@@ -137,4 +141,14 @@ def wire(command: Command) -> dict[str, Any]:
     # Older workers flatten Tinker chunks themselves.
     for datum in raw["data"]:
       datum["model_input"] = {"chunks": [{"tokens": datum["model_input"]}]}
+  elif isinstance(command, Sample):
+    # Omit new optional fields when at defaults so older workers with extra="forbid" stay compatible during rolling upgrades.
+    if raw.get("top_p") == 1.0:
+      raw.pop("top_p", None)
+    if raw.get("top_k") == -1:
+      raw.pop("top_k", None)
+    if raw.get("topk_sample_logprobs") == 0:
+      raw.pop("topk_sample_logprobs", None)
+    if not raw.get("record_stability_info"):
+      raw.pop("record_stability_info", None)
   return {**envelope, "payload": raw}

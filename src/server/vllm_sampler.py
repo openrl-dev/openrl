@@ -7,6 +7,7 @@ job shares a GPU with the trainer it takes a time-slicer turn around each batch,
 import argparse
 import asyncio
 import logging
+import math
 import os
 import signal
 import uuid
@@ -18,7 +19,7 @@ from accel_timeslicer.time_slicer import TimeSlicerClient, TimeSlicerRefused, ti
 from accel_timeslicer.workload import SAMPLER_CLAIM, WorkloadRef, local_workload_name
 from server.lora_snapshots import snapshot_root
 from server.sampling_dispatcher import Dispatcher, RevisionUnloadable, delta_applies, failed, redis_client
-from server.sampling_store import SamplingStore
+from server.sampling_store import TOPK_MASK_LOGPROB, SamplingStore, pack_topk_arrays
 from server.telemetry import gpu_turn, serving, set_phase
 from server.vllm_options import engine_args, sample_params, sample_result
 
@@ -26,6 +27,159 @@ logger = logging.getLogger(__name__)
 
 # The readiness probe passes once vLLM is up, and asleep when it shares its GPU.
 READY_FILE = os.getenv("OPEN_RL_SAMPLER_READY_FILE", "/tmp/open-rl-sampler-ready")
+TOPK_SENTINEL_LOGPROB = TOPK_MASK_LOGPROB
+_INF = math.inf
+
+
+def _finite_sample_logprob(val: float) -> float:
+  val = float(val)
+  return max(val, -9999.0) if math.isfinite(val) else -9999.0
+
+
+def _finite_topk_logprob(val: float) -> float:
+  val = float(val)
+  return val if (math.isfinite(val) and val > -9999.0) else TOPK_SENTINEL_LOGPROB
+
+
+def _rank_sort_key(tid: int, rank: int | None, logprob: float) -> tuple[int, float, int]:
+  lp = float(logprob)
+  return (rank if (rank is not None and rank >= 1) else 10**9, -(lp if math.isfinite(lp) else -1e9), int(tid))
+
+
+def _sort_step_topk(step: dict[int, Any], topk_k: int) -> list[tuple[int, float]]:
+  ranked = sorted(
+    step.items(),
+    key=lambda item: _rank_sort_key(int(item[0]), getattr(item[1], "rank", None), item[1].logprob),
+  )[:topk_k]
+  return [(int(tid), _finite_topk_logprob(entry.logprob)) for tid, entry in ranked]
+
+
+def _pack_vllm_topk(steps: Any, num_tokens: int, topk_k: int) -> dict[str, Any]:
+  """Pack vLLM per-position top-K logprobs directly into flat int32/float32 little-endian base64 arrays.
+
+  Fast path exploits vLLM's `Logprob.rank` (`1..k` on top-K entries) to place values directly in O(N*K)
+  without calling `sorted()` or allocating millions of `(int, float)` tuples. Falls back to the exact
+  `sorted()` tie-break for any step whose ranks are missing, duplicated, non-positive, non-contiguous,
+  or contain duplicate token IDs across entries.
+  """
+  if not steps:
+    length = num_tokens if num_tokens > 0 else 0
+    total = length * topk_k
+    return pack_topk_arrays([0] * total, [TOPK_SENTINEL_LOGPROB] * total, topk_k, length)
+
+  inf = _INF
+  mask = TOPK_SENTINEL_LOGPROB
+
+  # Support vLLM's FlatLogprobs directly without materializing per-position dicts.
+  if hasattr(steps, "start_indices") and hasattr(steps, "end_indices") and hasattr(steps, "token_ids") and hasattr(steps, "ranks"):
+    starts = steps.start_indices
+    ends = steps.end_indices
+    flat_tids = steps.token_ids
+    flat_lps = steps.logprobs
+    flat_ranks = steps.ranks
+    length = len(starts)
+    total = length * topk_k
+    ids = [0] * total
+    lps = [mask] * total
+    for pos in range(length):
+      s, e = starts[pos], ends[pos]
+      if s >= e:
+        continue
+      base = pos * topk_k
+      count = 0
+      unique_seen = 0
+      seen_bits = 0
+      seen_tids: set[int] = set()
+      fallback = False
+      for i in range(s, e):
+        r = flat_ranks[i]
+        if r is None or r < 1:
+          fallback = True
+          break
+        tid = flat_tids[i]
+        if r <= topk_k:
+          bit = 1 << r
+          idx = base + r - 1
+          if seen_bits & bit:
+            # vLLM V1 FlatLogprobs prepends sampled_token without deduplicating it from top_1..top_K.
+            if ids[idx] == tid:
+              continue
+            fallback = True
+            break
+          if tid in seen_tids:
+            fallback = True
+            break
+          seen_bits |= bit
+          seen_tids.add(tid)
+          lp = flat_lps[i]
+          ids[idx] = tid
+          lps[idx] = lp if (lp > -9999.0 and lp != inf) else mask
+          count += 1
+          unique_seen += 1
+        else:
+          if tid in seen_tids:
+            fallback = True
+            break
+          seen_tids.add(tid)
+          unique_seen += 1
+      contiguous = seen_bits == (1 << (count + 1)) - 2
+      if fallback or not (contiguous and count in (topk_k, unique_seen)):
+        ids[base : base + topk_k] = [0] * topk_k
+        lps[base : base + topk_k] = [mask] * topk_k
+        dedup: dict[int, tuple[int | None, float]] = {}
+        for i in range(s, e):
+          tid = int(flat_tids[i])
+          cand = (flat_ranks[i], flat_lps[i])
+          prev = dedup.get(tid)
+          if prev is None or _rank_sort_key(tid, cand[0], cand[1]) < _rank_sort_key(tid, prev[0], prev[1]):
+            dedup[tid] = cand
+        ranked = sorted(
+          dedup.items(),
+          key=lambda item: _rank_sort_key(item[0], item[1][0], item[1][1]),
+        )[:topk_k]
+        for j, (tid, (_, lp)) in enumerate(ranked):
+          ids[base + j] = int(tid)
+          lps[base + j] = _finite_topk_logprob(lp)
+    return pack_topk_arrays(ids, lps, topk_k, length)
+
+  length = len(steps)
+  total = length * topk_k
+  ids = [0] * total
+  lps = [mask] * total
+  for pos, step in enumerate(steps):
+    if not step:
+      continue
+    base = pos * topk_k
+    count = 0
+    seen_bits = 0
+    fallback = False
+    try:
+      for tid, entry in step.items():
+        r = entry.rank
+        if r is None or r < 1:
+          fallback = True
+          break
+        if r <= topk_k:
+          bit = 1 << r
+          if seen_bits & bit:
+            fallback = True
+            break
+          seen_bits |= bit
+          idx = base + r - 1
+          lp = entry.logprob
+          ids[idx] = tid
+          lps[idx] = lp if (lp > -9999.0 and lp != inf) else mask
+          count += 1
+    except AttributeError:
+      fallback = True
+    contiguous = seen_bits == (1 << (count + 1)) - 2
+    if fallback or not (contiguous and (count == topk_k or count == len(step))):
+      ids[base : base + topk_k] = [0] * topk_k
+      lps[base : base + topk_k] = [mask] * topk_k
+      for j, (tid, lp) in enumerate(_sort_step_topk(step, topk_k)):
+        ids[base + j] = tid
+        lps[base + j] = lp
+  return pack_topk_arrays(ids, lps, topk_k, length)
 
 
 class Sampler:
@@ -95,9 +249,15 @@ class Sampler:
       raise RuntimeError("The engine is dead")  # left pending for the restarted engine, since this one never saw it
     prompt = list(r["prompt_token_ids"])
     request_id = f"{r['request_id']}-{uuid.uuid4().hex[:8]}"
+    topk_k = int(r.get("topk_sample_logprobs") or 0)
     final = None
     try:
-      params = SamplingParams(**sample_params(r), output_kind=RequestOutputKind.FINAL_ONLY)
+      sp_kwargs = sample_params(r)
+      if not sp_kwargs.get("stop"):
+        sp_kwargs["detokenize"] = False
+      if topk_k > 0 and hasattr(SamplingParams, "flat_logprobs"):
+        sp_kwargs["flat_logprobs"] = True
+      params = SamplingParams(**sp_kwargs, output_kind=RequestOutputKind.FINAL_ONLY)
       stream = self.engine.generate(prompt={"prompt_token_ids": prompt}, sampling_params=params, request_id=request_id, lora_request=lora_request)
       async for output in stream:
         final = output
@@ -108,13 +268,37 @@ class Sampler:
     except EngineGenerateError as exc:
       return failed(f"Sampler failed the request: {exc.__cause__!r}")
     sequences = []
+    topk_packed: list[dict[str, Any]] = []
     for choice in final.outputs:
       tokens = list(choice.token_ids)
-      sequences.append((tokens, [step[token].logprob for token, step in zip(tokens, choice.logprobs or [])], choice.finish_reason))
+      steps = choice.logprobs or []
+      if hasattr(steps, "start_indices") and hasattr(steps, "end_indices") and hasattr(steps, "token_ids"):
+        starts, ends, flat_tids, flat_lps = steps.start_indices, steps.end_indices, steps.token_ids, steps.logprobs
+        logprobs = []
+        for pos, token in enumerate(tokens):
+          if pos < len(starts):
+            s, e = starts[pos], ends[pos]
+            found_lp = -9999.0
+            for i in range(s, e):
+              if flat_tids[i] == token:
+                found_lp = _finite_sample_logprob(flat_lps[i])
+                break
+            logprobs.append(found_lp)
+      else:
+        logprobs = [_finite_sample_logprob(step[token].logprob) if (step and token in step) else -9999.0 for token, step in zip(tokens, steps)]
+      if topk_k > 0:
+        topk_packed.append(_pack_vllm_topk(steps, len(tokens), topk_k))
+      sequences.append((tokens, logprobs, choice.finish_reason))
     prompt_logprobs = None
     if r["include_prompt_logprobs"]:
-      prompt_logprobs = [None if step is None else step[token].logprob for token, step in zip(prompt, final.prompt_logprobs)]
-    return sample_result(sequences, prompt_logprobs)
+      prompt_logprobs = [
+        None if (not step or token not in step) else _finite_sample_logprob(step[token].logprob) for token, step in zip(prompt, final.prompt_logprobs)
+      ]
+    result = sample_result(sequences, prompt_logprobs, topk_k=0)
+    if topk_k > 0:
+      for seq_entry, packed in zip(result["sequences"], topk_packed, strict=True):
+        seq_entry.update(packed)
+    return result
 
   def adapter(self, r: dict[str, Any]) -> Any:
     """The record's LoRA, or None for base weights. vLLM loads an adapter inside the engine step, where a missing one

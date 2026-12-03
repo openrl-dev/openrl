@@ -38,7 +38,7 @@ from server.model_metadata import (
 )
 from server.observability.router import router
 from server.sampling_dispatcher import SAMPLE_DEADLINE_SECONDS
-from server.sampling_store import SamplingStore
+from server.sampling_store import SamplingStore, decode_topk_rows, topk_redis_url
 from server.session_registry import SessionRegistry
 from server.store import get_state_store, get_store
 from server.vllm_options import split_stop
@@ -457,6 +457,9 @@ class AsampleRequest(BaseModel):
   num_samples: int = 1
   # The SDK has sent this under both names.
   prompt_logprobs: bool = Field(default=False, validation_alias=AliasChoices("prompt_logprobs", "include_prompt_logprobs"))
+  topk_sample_logprobs: int = Field(default=0, ge=0, le=1024)
+  topk_prompt_logprobs: int = Field(default=0, ge=0, le=0)
+  record_stability_info: bool = False
   model_id: str | None = None
   sampling_session_id: str | None = None
   seq_id: int | None = None
@@ -716,6 +719,37 @@ def check_lora_jobs_per_runtime() -> None:
     raise RuntimeError(f"OPEN_RL_LORA_JOBS_PER_RUNTIME is {value!r}; it must be 0 (one runtime) or a positive number of jobs")
 
 
+def _decode_sample_json_topk(response: dict[str, Any]) -> dict[str, Any]:
+  """Expand binary base64 top-K fields back to nested `topk_logprobs` lists for legacy JSON clients."""
+  sequences = response.get("sequences")
+  has_b64_seq = isinstance(sequences, list) and any(
+    isinstance(seq, dict) and "topk_token_ids_b64" in seq and "topk_logprobs" not in seq for seq in sequences
+  )
+  has_b64_prompt = "topk_prompt_token_ids_b64" in response and "topk_prompt_logprobs" not in response
+  if not has_b64_seq and not has_b64_prompt:
+    return response
+  out = dict(response)
+  if has_b64_seq:
+    decoded_seqs = []
+    for seq in sequences:
+      if isinstance(seq, dict) and "topk_token_ids_b64" in seq and "topk_logprobs" not in seq:
+        entry = {k: v for k, v in seq.items() if k not in ("topk_token_ids_b64", "topk_logprobs_b64", "topk_length")}
+        entry["topk_logprobs"] = decode_topk_rows(seq)
+        decoded_seqs.append(entry)
+      else:
+        decoded_seqs.append(seq)
+    out["sequences"] = decoded_seqs
+  if has_b64_prompt:
+    prompt_seq = {
+      "topk_token_ids_b64": out.pop("topk_prompt_token_ids_b64"),
+      "topk_logprobs_b64": out.pop("topk_prompt_logprobs_b64", ""),
+      "topk_k": out.get("topk_prompt_k", 0),
+      "topk_length": out.pop("topk_prompt_length", 0),
+    }
+    out["topk_prompt_logprobs"] = decode_topk_rows(prompt_seq)
+  return out
+
+
 def translate_future_result(result: dict) -> dict:
   result_type = result.get("type")
   if result_type in {"model_created", "model_loaded_from_state"}:
@@ -750,7 +784,12 @@ def translate_future_result(result: dict) -> dict:
       response["path"] = tinker_state_path(response["path"])
     if result_type in ("state_saved", "sampler_weights_saved", "weights_saved"):
       response.pop("metrics", None)  # recorded by telemetry on the worker; not part of the SDK's save responses
+    if result_type == "sample_completed":
+      return _decode_sample_json_topk(response)
     return response
+
+  if result_type == "sample":
+    return _decode_sample_json_topk(result)
 
   return result
 
@@ -1485,6 +1524,11 @@ async def accept_pool_sample(req: AsampleRequest, prompt: list[int]) -> str:
       raise HTTPException(status_code=400, detail=f"No saved LoRA sampler weights for {ref}")
   pool = meta.pool(lookup_id)
 
+  if req.record_stability_info and not topk_redis_url():
+    raise HTTPException(
+      status_code=400,
+      detail="record_stability_info requires OPEN_RL_TOPK_REDIS_URL to be configured",
+    )
   params = req.sampling_params
   stop, stop_token_ids = split_stop(params.stop)
   return await SamplingStore(store.redis).accept(
@@ -1498,6 +1542,8 @@ async def accept_pool_sample(req: AsampleRequest, prompt: list[int]) -> str:
       "prompt_token_ids": prompt,
       "sampling_params": {"n": req.num_samples, **params.model_dump(exclude={"stop"}), "stop": stop or [], "stop_token_ids": stop_token_ids or []},
       "include_prompt_logprobs": req.prompt_logprobs,
+      "topk_sample_logprobs": req.topk_sample_logprobs,
+      "record_stability_info": req.record_stability_info,
     }
   )
 
@@ -1514,6 +1560,11 @@ async def asample(req: AsampleRequest):
   lookup_id = base_model_id or model_id
 
   if get_sampler_backend() == "torch":
+    if req.record_stability_info and os.getenv("REDIS_URL") and not topk_redis_url():
+      raise HTTPException(
+        status_code=400,
+        detail="record_stability_info requires OPEN_RL_TOPK_REDIS_URL to be configured",
+      )
     req_id = await enqueue(
       commands.Sample(
         request_id=new_request_id(),
@@ -1521,8 +1572,12 @@ async def asample(req: AsampleRequest):
         prompt_tokens=prompt,
         max_tokens=params.max_tokens,
         temperature=params.temperature,
+        top_p=params.top_p,
+        top_k=params.top_k,
         num_samples=num_samples,
         prompt_logprobs=req.prompt_logprobs,
+        topk_sample_logprobs=req.topk_sample_logprobs,
+        record_stability_info=req.record_stability_info,
       )
     )
     return {"request_id": req_id, "sample_sequence_ids": sample_sequence_ids(req_id, num_samples)}
