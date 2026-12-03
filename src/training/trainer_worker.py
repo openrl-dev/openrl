@@ -364,6 +364,9 @@ class BaseTrainerWorker:
     num_samples: int = 1,
     temperature: float = 0.0,
     include_prompt_logprobs: bool = False,
+    top_p: float = 1.0,
+    top_k: int = -1,
+    topk_sample_logprobs: int = 0,
   ) -> dict[str, Any]:
     """Generate completions from model."""
     model.eval()
@@ -381,8 +384,8 @@ class BaseTrainerWorker:
         pad_token_id=self.tokenizer.pad_token_id or self.tokenizer.eos_token_id,
         do_sample=do_sample,
         temperature=temperature if do_sample else None,
-        top_p=None,
-        top_k=None,
+        top_p=top_p if (do_sample and 0.0 < top_p < 1.0) else None,
+        top_k=top_k if (do_sample and top_k > 0) else None,
         num_return_sequences=num_samples,
         output_scores=True,
         return_dict_in_generate=True,
@@ -394,14 +397,25 @@ class BaseTrainerWorker:
       generated_tokens = gen_sequences[len(prompt_tokens) :].cpu().tolist()
 
       logprobs = []
+      topk_logprobs: list[list[tuple[int, float]]] | None = [] if topk_sample_logprobs > 0 else None
+      actual_topk_k = 0
       for token_step_idx in range(len(generated_tokens)):
         score_tensor = outputs.scores[token_step_idx]
         logprob_dist = torch.nn.functional.log_softmax(score_tensor[seq_idx], dim=-1)
         token_id = generated_tokens[token_step_idx]
         logprob = logprob_dist[token_id].item()
         logprobs.append(self.sanitize_float(logprob))
+        if topk_logprobs is not None:
+          k = min(int(topk_sample_logprobs), int(logprob_dist.shape[-1]))
+          actual_topk_k = k
+          vals, idxs = torch.topk(logprob_dist, k=k, dim=-1)
+          topk_logprobs.append([(int(tid), self.sanitize_float(float(lp))) for tid, lp in zip(idxs.cpu().tolist(), vals.cpu().tolist(), strict=True)])
 
-      sequences_out.append({"tokens": generated_tokens, "logprobs": logprobs, "stop_reason": "stop"})
+      seq_entry: dict[str, Any] = {"tokens": generated_tokens, "logprobs": logprobs, "stop_reason": "stop"}
+      if topk_logprobs is not None:
+        seq_entry["topk_logprobs"] = topk_logprobs
+        seq_entry["topk_k"] = actual_topk_k
+      sequences_out.append(seq_entry)
 
     result = {"sequences": sequences_out}
     if prompt_logprobs is not None:

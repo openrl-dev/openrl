@@ -1,9 +1,13 @@
 """Each sampling pool's pending requests are one Redis stream, read without removal.
 Results land in the `open_rl:future:<id>` list that `retrieve_future` already reads."""
 
+import base64
 import json
+import math
+import sys
 import time
 from array import array
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import redis.asyncio as redis
@@ -15,6 +19,137 @@ RESULT_TTL_SECONDS = 300
 PENDING_TTL_SECONDS = 3 * 24 * 3600
 # The API server reads streams this many entries at a time, so a backlog of long prompts never sits in memory at once.
 SWEEP_PAGE = 100
+
+TOPK_MASK_LOGPROB = -99999.0
+_LITTLE_ENDIAN = sys.byteorder == "little"
+_INF = math.inf
+
+
+def _array_to_le_bytes(code: str, values: Sequence[Any]) -> bytes:
+  arr = values if isinstance(values, array) and values.typecode == code else array(code, values)
+  if not _LITTLE_ENDIAN:
+    arr = array(code, arr)
+    arr.byteswap()
+  return arr.tobytes()
+
+
+def _le_bytes_to_array(code: str, raw: bytes) -> array:
+  arr = array(code)
+  arr.frombytes(raw)
+  if not _LITTLE_ENDIAN:
+    arr.byteswap()
+  return arr
+
+
+def pack_topk_arrays(token_ids: Sequence[int], logprobs: Sequence[float], k: int, length: int) -> dict[str, Any]:
+  """Pack flat `[length, k]` int32 token IDs and float32 logprobs as base64 little-endian strings.
+
+  The byte layout matches `tinker_public_pb2.TopkLogprobs` directly so the API server can forward
+  decoded bytes straight into the protobuf response without Python per-token loops.
+  """
+  k = int(k)
+  length = int(length)
+  if length <= 0 or k <= 0:
+    return {"topk_token_ids_b64": "", "topk_logprobs_b64": "", "topk_k": k, "topk_length": length}
+  expected = length * k
+  if len(token_ids) != expected or len(logprobs) != expected:
+    raise ValueError(f"Expected {expected} top-k entries for length={length}, k={k}; got {len(token_ids)} and {len(logprobs)}")
+  return {
+    "topk_token_ids_b64": base64.b64encode(_array_to_le_bytes("i", token_ids)).decode("ascii"),
+    "topk_logprobs_b64": base64.b64encode(_array_to_le_bytes("f", logprobs)).decode("ascii"),
+    "topk_k": k,
+    "topk_length": length,
+  }
+
+
+def pack_topk_rows(rows: Sequence[Any], k: int = 0) -> dict[str, Any]:
+  """Pack legacy per-position `[(token_id, logprob), ...]` rows into the flat binary base64 wire format."""
+  length = len(rows)
+  inferred_k = int(k) or max((len(row) for row in rows if row), default=0)
+  if length == 0 or inferred_k <= 0:
+    return {"topk_token_ids_b64": "", "topk_logprobs_b64": "", "topk_k": inferred_k, "topk_length": length}
+  total = length * inferred_k
+  ids = [0] * total
+  lps = [TOPK_MASK_LOGPROB] * total
+  inf = _INF
+  mask = TOPK_MASK_LOGPROB
+  for pos, row in enumerate(rows):
+    if not row:
+      continue
+    base = pos * inferred_k
+    limit = inferred_k if len(row) > inferred_k else len(row)
+    for j in range(limit):
+      tid, lp = row[j]
+      ids[base + j] = int(tid)
+      fval = float(lp)
+      lps[base + j] = fval if (fval > -9999.0 and fval != inf) else mask
+  return pack_topk_arrays(ids, lps, inferred_k, length)
+
+
+def unpack_topk_b64(seq: Mapping[str, Any]) -> tuple[bytes, bytes, int, int] | None:
+  """Return `(token_ids_le_bytes, logprobs_le_bytes, k, length)` if `seq` carries binary top-K fields."""
+  ids_b64 = seq.get("topk_token_ids_b64")
+  lps_b64 = seq.get("topk_logprobs_b64")
+  if ids_b64 is None or lps_b64 is None:
+    return None
+  k = int(seq.get("topk_k") or 0)
+  length = int(seq.get("topk_length") or 0)
+  if length <= 0 or k <= 0:
+    return b"", b"", k, length
+  return base64.b64decode(ids_b64), base64.b64decode(lps_b64), k, length
+
+
+def decode_topk_rows(seq: Mapping[str, Any]) -> list[list[list[int | float]]] | None:
+  """Decode binary top-K fields back to legacy nested `[[tid, lp], ...]` rows for JSON HTTP clients."""
+  unpacked = unpack_topk_b64(seq)
+  if unpacked is None:
+    return None
+  ids_bytes, lps_bytes, k, length = unpacked
+  if length <= 0 or k <= 0:
+    return [[] for _ in range(max(0, length))]
+  ids = _le_bytes_to_array("i", ids_bytes)
+  lps = _le_bytes_to_array("f", lps_bytes)
+  rows: list[list[list[int | float]]] = []
+  for pos in range(length):
+    base = pos * k
+    end = k
+    while end > 0 and ids[base + end - 1] == 0 and lps[base + end - 1] <= -99990.0:
+      end -= 1
+    rows.append([[int(ids[base + j]), float(lps[base + j])] for j in range(end)])
+  return rows
+
+
+def compact_sample_result(result: dict[str, Any]) -> dict[str, Any]:
+  """Convert any legacy nested `topk_logprobs` lists in a sample result into compact binary base64 fields."""
+  if result.get("type") not in ("sample", "sample_completed"):
+    return result
+  sequences = result.get("sequences")
+  has_legacy_seq = isinstance(sequences, list) and any(
+    isinstance(seq, dict) and seq.get("topk_logprobs") is not None and "topk_token_ids_b64" not in seq for seq in sequences
+  )
+  has_legacy_prompt = result.get("topk_prompt_logprobs") is not None and "topk_prompt_token_ids_b64" not in result
+  if not has_legacy_seq and not has_legacy_prompt:
+    return result
+  out = dict(result)
+  if has_legacy_seq:
+    new_seqs = []
+    for seq in sequences:
+      if isinstance(seq, dict) and seq.get("topk_logprobs") is not None and "topk_token_ids_b64" not in seq:
+        packed = pack_topk_rows(seq["topk_logprobs"], int(seq.get("topk_k") or 0))
+        entry = {key: val for key, val in seq.items() if key != "topk_logprobs"}
+        entry.update(packed)
+        new_seqs.append(entry)
+      else:
+        new_seqs.append(seq)
+    out["sequences"] = new_seqs
+  if has_legacy_prompt:
+    packed_prompt = pack_topk_rows(result["topk_prompt_logprobs"], int(result.get("topk_prompt_k") or 0))
+    out.pop("topk_prompt_logprobs", None)
+    out["topk_prompt_token_ids_b64"] = packed_prompt["topk_token_ids_b64"]
+    out["topk_prompt_logprobs_b64"] = packed_prompt["topk_logprobs_b64"]
+    out["topk_prompt_k"] = packed_prompt["topk_k"]
+    out["topk_prompt_length"] = packed_prompt["topk_length"]
+  return out
 
 
 def stream_key(pool: str) -> str:
@@ -99,12 +234,13 @@ class SamplingStore:
     """Save the first final result and drop the pending entry. False if it already has one. A saved result is recorded
     as a sample its client got, started at started_at, or when the request was accepted."""
     stream, future, entry_id = stream_key(record["pool"]), future_key(record["request_id"]), record["entry_id"]
+    payload = json.dumps(compact_sample_result(result))
 
     async def save(pipe) -> bool:
       if not await pipe.xrange(stream, entry_id, entry_id):
         return False
       pipe.multi()
-      pipe.rpush(future, json.dumps(result))
+      pipe.rpush(future, payload)
       pipe.expire(future, RESULT_TTL_SECONDS)
       pipe.xdel(stream, entry_id)
       if key := record.get("idempotency_key"):
