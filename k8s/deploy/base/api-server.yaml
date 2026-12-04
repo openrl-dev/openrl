@@ -77,6 +77,18 @@ spec:
               name: open-rl-images
               key: dispatcher
               optional: true
+        - name: OPEN_RL_TPU_TRAINER_IMAGE
+          valueFrom:
+            configMapKeyRef:
+              name: open-rl-images
+              key: tpu-trainer
+              optional: true
+        - name: OPEN_RL_TPU_SAMPLER_IMAGE
+          valueFrom:
+            configMapKeyRef:
+              name: open-rl-images
+              key: tpu-sampler
+              optional: true
         resources:
           limits:
             memory: "2Gi"

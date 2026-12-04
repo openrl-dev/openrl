@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
+from server.accelerators import Accelerator
 from server.store import StateStore
 from training.types import TRAINER_BACKENDS, FFTConfig, FineTuningType, LoraConfig
 
@@ -46,6 +47,9 @@ class TrainingModelMetadata(BaseModel):
   sampler_replicas: int = 1
   exclusive: bool = False
   trainer_backend: str = "pytorch"
+  # Set once when the model is created. Records from before these fields ran on GPU.
+  trainer_accel_prefs: Accelerator = "gpu"
+  sampler_accel_prefs: Accelerator = "gpu"
   # Records from before the rename hold it as trainer_gpus.
   trainer_device_count: int = Field(default=1, validation_alias=AliasChoices("trainer_device_count", "trainer_gpus"))
   trainer_cp: int = 1
@@ -74,14 +78,19 @@ class TrainingModelMetadata(BaseModel):
     trainer is sized for its job, so it serves only that job."""
     return self.fine_tuning_type == "lora" and not self.exclusive and self.trainer_device_count == 1
 
+  def accelerator_for(self, role: str) -> Accelerator:
+    """The accelerator a role's workers run on."""
+    return self.trainer_accel_prefs if role == "trainer" else self.sampler_accel_prefs
+
   def trainer_image(self) -> str | None:
     """The image trainer_backend names, when it is an image and not a trainer."""
     return None if self.trainer_backend in TRAINER_BACKENDS else self.trainer_backend
 
   def runtime(self, model_id: str) -> str:
     """The id of the workers that serve this job. LoRA jobs share workers only
-    with jobs on the same trainer backend. A sampling session on a bare base-model
-    name that does not share is kept apart from the base model's shared runtime."""
+    with jobs on the same trainer backend and the same accelerators. A sampling
+    session on a bare base-model name that does not share is kept apart from the
+    base model's shared runtime."""
     if not self.shares_runtime():
       return f"base-{model_id}" if model_id == self.base_model else model_id
     return self.shared_runtime(self.runtime_slot)
@@ -89,13 +98,17 @@ class TrainingModelMetadata(BaseModel):
   def shared_runtime(self, slot: int) -> str:
     """The id of one of the shared LoRA runtimes for this job's base model and
     trainer backend. Slot 0 keeps the plain id."""
+    # A TPU runtime is its own; GPU keeps the bare id. When only one role runs on
+    # TPU the id names it, so jobs share only workers on the same hardware.
+    on_tpu = [role for role in ("trainer", "sampler") if self.accelerator_for(role) == "tpu"]
+    accel = "" if not on_tpu else "tpu-" if len(on_tpu) == 2 else f"tpu-{on_tpu[0]}-"
     if self.trainer_backend == "pytorch":
-      shared = self.base_model
+      shared = f"{accel}{self.base_model}"
     elif image := self.trainer_image():
       # An image ref is not label safe, so a hash of it keeps images apart.
-      shared = f"image-{hashlib.sha256(image.encode()).hexdigest()[:10]}-{self.base_model}"
+      shared = f"{accel}image-{hashlib.sha256(image.encode()).hexdigest()[:10]}-{self.base_model}"
     else:
-      shared = f"{self.trainer_backend}-{self.base_model}"
+      shared = f"{accel}{self.trainer_backend}-{self.base_model}"
     return shared if slot == 0 else f"{shared}#slot{slot}"
 
   def pool(self, model_id: str) -> str:

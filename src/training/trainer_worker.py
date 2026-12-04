@@ -10,7 +10,7 @@ from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
 from server import telemetry
 from training import losses
-from training.distributed import local_rank
+from training.device import resolve_device
 from training.types import Datum
 
 # Position marker for a filler pass, see _run_batches.
@@ -37,25 +37,21 @@ def chunk_target_logprobs(head: torch.nn.Module, softcap: float | None, hidden: 
 
 
 class BaseTrainerWorker:
-  # Whether backward runs collectives that every data-parallel rank must join
-  # (FSDP). Such backends need equal pass counts across ranks.
-  backward_runs_collectives = False
   # Rows per output-head chunk in compute_target_logprobs. 1024 rows x a 262k
   # vocab x fp32 is 1 GiB per live copy.
   LOGPROB_CHUNK_TOKENS = 1024
+  # Smallest padded sequence length on TPU, where every new shape compiles a new program.
+  MIN_LENGTH_BUCKET = 64
+  # Whether backward runs collectives that every data-parallel rank must join
+  # (FSDP). Such backends need equal pass counts across ranks.
+  backward_runs_collectives = False
 
   def __init__(self):
     self.tokenizer: PreTrainedTokenizerBase | None = None
+    self.device = resolve_device()
     self.last_token_budget: int | None = None
     # What the last save moved, for the op record: a sparse delta's density and size, or empty for a full checkpoint.
     self.last_save_metrics: dict[str, float] = {}
-
-    if torch.cuda.is_available():
-      self.device = torch.device("cuda", local_rank())
-    elif torch.backends.mps.is_available():
-      self.device = torch.device("mps")
-    else:
-      self.device = torch.device("cpu")
 
   def is_ready(self) -> bool:
     """Whether a model is loaded and the worker can serve requests. The
@@ -142,17 +138,20 @@ class BaseTrainerWorker:
       batch_data = [datum for _, datum in batch]
       is_filler = batch_positions == [FILLER_DATUM_INDEX]
       batch_indices = [] if is_filler else [local_indices[position] for position in batch_positions]
+      if self.shape_bucketing_enabled():
+        batch_data += [self.padding_datum() for _ in range(self.bucket_size(len(batch_data)) - len(batch_data))]
 
       input_ids, attention_mask, input_lengths = self.pad_model_inputs(batch_data)
       target_token_ids, weights, lengths = self.pad_targets_and_weights(batch_data, input_lengths)
+      width = weights.shape[1]
       target_logprobs = self.compute_target_logprobs(model, input_ids, attention_mask, target_token_ids)
 
       match loss_fn:
         case "cross_entropy":
           elementwise_loss = losses.cross_entropy_loss(target_logprobs, weights)
         case "importance_sampling":
-          old_logprobs = self.pad_sequences([datum.loss_fn_inputs["logprobs"].data for datum in batch_data], lengths, torch.float32)
-          advantages = self.pad_sequences([datum.loss_fn_inputs["advantages"].data for datum in batch_data], lengths, torch.float32)
+          old_logprobs = self.pad_sequences([datum.loss_fn_inputs["logprobs"].data for datum in batch_data], lengths, torch.float32, width=width)
+          advantages = self.pad_sequences([datum.loss_fn_inputs["advantages"].data for datum in batch_data], lengths, torch.float32, width=width)
           elementwise_loss = losses.importance_sampling_loss(
             target_logprobs,
             weights,
@@ -160,8 +159,8 @@ class BaseTrainerWorker:
             advantages,
           )
         case "ppo":
-          old_logprobs = self.pad_sequences([datum.loss_fn_inputs["logprobs"].data for datum in batch_data], lengths, torch.float32)
-          advantages = self.pad_sequences([datum.loss_fn_inputs["advantages"].data for datum in batch_data], lengths, torch.float32)
+          old_logprobs = self.pad_sequences([datum.loss_fn_inputs["logprobs"].data for datum in batch_data], lengths, torch.float32, width=width)
+          advantages = self.pad_sequences([datum.loss_fn_inputs["advantages"].data for datum in batch_data], lengths, torch.float32, width=width)
           elementwise_loss = losses.ppo_loss(
             target_logprobs,
             weights,
@@ -255,14 +254,19 @@ class BaseTrainerWorker:
     batch: list[tuple[int, Datum]] = []
     batch_max_len = 0
     batch_tokens = 0
+    bucketing = self.shape_bucketing_enabled()
 
     for item in ordered_data:
       length = len(item[1].model_input)
       next_max_len = max(batch_max_len, length)
       next_size = len(batch) + 1
       next_padded_tokens = next_max_len * next_size
-      over_token_budget = next_padded_tokens > token_budget
+      # The padding share is judged on the real shape; bucketing pads on top of it.
       over_padding = next_padded_tokens - (batch_tokens + length) > MAX_PADDING_SHARE * next_padded_tokens
+      if bucketing:
+        # Cost the padded shape the batch will run at.
+        next_padded_tokens = self.bucket_size(next_max_len, self.MIN_LENGTH_BUCKET) * self.bucket_size(next_size)
+      over_token_budget = next_padded_tokens > token_budget
 
       if batch and (over_token_budget or over_padding):
         batches.append(batch)
@@ -279,19 +283,49 @@ class BaseTrainerWorker:
 
     return batches
 
+  def shape_bucketing_enabled(self) -> bool:
+    """Pad batches to power-of-two shapes on TPU, so XLA compiles a bounded set of programs."""
+    return self.device.type == "tpu"
+
+  @staticmethod
+  def bucket_size(value: int, minimum: int = 1) -> int:
+    """Round value up to the next power-of-two multiple of minimum."""
+    bucket = minimum
+    while bucket < value:
+      bucket *= 2
+    return bucket
+
+  @staticmethod
+  def padding_datum() -> Datum:
+    """Return a one-token datum with zero loss weight, used to pad a batch to its bucketed row count."""
+    return Datum(
+      model_input=[0],
+      loss_fn_inputs={"target_tokens": {"data": [0]}, "weights": {"data": [0.0]}, "logprobs": {"data": [0.0]}, "advantages": {"data": [0.0]}},
+    )
+
+  def padded_length(self, lengths: list[int]) -> int:
+    """Return max(lengths), rounded up to a length bucket when bucketing."""
+    if self.shape_bucketing_enabled():
+      return self.bucket_size(max(lengths), self.MIN_LENGTH_BUCKET)
+    return max(lengths)
+
   def pad_sequences(
     self,
     sequences: list[list[int] | list[float]],
     lengths: list[int],
     dtype: torch.dtype,
     pad_value: int | float = 0,
+    width: int | None = None,
   ) -> torch.Tensor:
-    """Return padded values with shape [batch, max(lengths)]."""
-    padded = torch.full((len(sequences), max(lengths)), pad_value, dtype=dtype, device=self.device)
-    for row, sequence in enumerate(sequences):
-      length = lengths[row]
-      padded[row, :length] = padded.new_tensor(sequence[:length])
-    return padded
+    """Return padded values with shape [batch, width or max(lengths)].
+
+    Padded on the host and moved in one copy. A per-row write into a device
+    tensor is a device kernel shaped by that row's length, and on TPU every new
+    shape compiles a program that stays in memory for the life of the process.
+    """
+    width = width or max(lengths)
+    rows = [list(sequence[: lengths[row]]) + [pad_value] * (width - lengths[row]) for row, sequence in enumerate(sequences)]
+    return torch.tensor(rows, dtype=dtype).to(self.device)
 
   def pad_model_inputs(
     self,
@@ -299,14 +333,12 @@ class BaseTrainerWorker:
   ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
     """Return input_ids and attention_mask with shape [batch, max_input_len]."""
     pad_token_id = self.tokenizer.pad_token_id if self.tokenizer and self.tokenizer.pad_token_id is not None else 0
-    batch_size = len(data)
     input_lengths = [len(datum.model_input) for datum in data]
-    max_input_len = max(input_lengths)
+    max_input_len = self.padded_length(input_lengths)
 
-    input_ids = self.pad_sequences([datum.model_input for datum in data], input_lengths, torch.long, pad_token_id)
-    attention_mask = input_ids.new_zeros((batch_size, max_input_len))
-    for row, input_len in enumerate(input_lengths):
-      attention_mask[row, :input_len] = 1
+    input_ids = self.pad_sequences([datum.model_input for datum in data], input_lengths, torch.long, pad_token_id, width=max_input_len)
+    mask_rows = [[1] * input_len + [0] * (max_input_len - input_len) for input_len in input_lengths]
+    attention_mask = torch.tensor(mask_rows, dtype=torch.long).to(self.device)
 
     return input_ids, attention_mask, input_lengths
 
@@ -319,11 +351,12 @@ class BaseTrainerWorker:
     batch_size = len(data)
     target_lengths = [len(datum.loss_fn_inputs["target_tokens"].data) for datum in data]
     lengths = [min(input_lengths[row], target_lengths[row]) for row in range(batch_size)]
-    target_token_ids = self.pad_sequences([datum.loss_fn_inputs["target_tokens"].data for datum in data], lengths, torch.long)
+    width = self.padded_length(lengths)
+    target_token_ids = self.pad_sequences([datum.loss_fn_inputs["target_tokens"].data for datum in data], lengths, torch.long, width=width)
     weight_sequences = [
       datum.loss_fn_inputs["weights"].data if "weights" in datum.loss_fn_inputs else [1.0] * target_lengths[row] for row, datum in enumerate(data)
     ]
-    weights = self.pad_sequences(weight_sequences, lengths, torch.float32)
+    weights = self.pad_sequences(weight_sequences, lengths, torch.float32, width=width)
 
     return target_token_ids, weights, lengths
 

@@ -55,6 +55,29 @@ class FootprintTest(unittest.TestCase):
     self.assertGreater(big.host_request_bytes, 110 * GIB)
     self.assertEqual(big.host_limit_bytes, big.host_request_bytes)
 
+  def test_tpu_host_memory_covers_the_measured_peaks(self) -> None:
+    # v6e, 100 steps: peak working set of the LoRA trainer and peak RSS of the
+    # sampler, in GiB.
+    measured = {
+      ("Qwen/Qwen3-0.6B", "trainer"): 19.1,
+      ("Qwen/Qwen3-0.6B", "sampler"): 6.5,
+      ("google/gemma-4-E2B-it", "trainer"): 18.6,
+      ("google/gemma-4-E2B-it", "sampler"): 10.6,
+    }
+    for (model, role), peak in measured.items():
+      fp = footprint(model, "lora", role, accelerator="tpu")
+      self.assertTrue(peak * GIB < fp.host_request_bytes <= 2 * peak * GIB, f"{model} {role} {fp}")
+      self.assertEqual(fp.host_limit_bytes, fp.host_request_bytes)
+
+  def test_tpu_keeps_the_gpu_device_figure(self) -> None:
+    for role in ("trainer", "sampler"):
+      tpu = footprint("google/gemma-4-E2B-it", "lora", role, accelerator="tpu")
+      self.assertEqual(tpu.accelerator_bytes, footprint("google/gemma-4-E2B-it", "lora", role).accelerator_bytes)
+
+  def test_gpu_is_the_default_accelerator(self) -> None:
+    for role in ("trainer", "sampler"):
+      self.assertEqual(footprint("Qwen/Qwen3-0.6B", "lora", role), footprint("Qwen/Qwen3-0.6B", "lora", role, accelerator="gpu"))
+
   def test_resources_render_as_whole_gib(self) -> None:
     fp = footprint("Qwen/Qwen2.5-0.5B", "lora", "trainer")
     self.assertRegex(fp.accelerator, r"^\d+Gi$")

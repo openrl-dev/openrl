@@ -4,6 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from fastapi import HTTPException
+
 from server import api_server
 from server.session_registry import SessionRegistry
 from server.store import InMemoryStateStore
@@ -167,6 +169,19 @@ class ApiServerInlineWorkerLaunchTest(unittest.IsolatedAsyncioTestCase):
       await api_server.ensure_sampler_launched("model-x")
 
     self.assertEqual(self.worker_manager.launched_sampler_model_ids, ["model-x"])
+
+  async def test_ensure_sampler_launched_fails_with_the_launch_error(self) -> None:
+    def refuse(model_id: str, role: str) -> None:
+      raise RuntimeError("workload create failed")
+
+    with (
+      patch.dict("os.environ", {"SAMPLING_BACKEND": "vllm"}),
+      patch.object(self.worker_manager, "ensure", refuse),
+      self.assertRaises(HTTPException) as caught,
+    ):
+      await api_server.ensure_sampler_launched("model-x")
+    self.assertEqual(caught.exception.status_code, 500)
+    self.assertIn("workload create failed", caught.exception.detail)
 
   async def test_an_rl_job_starts_the_sampler_with_the_trainer(self) -> None:
     with patch.dict("os.environ", {"OPEN_RL_ENABLE_FFT": "true", "SAMPLING_BACKEND": "vllm"}):

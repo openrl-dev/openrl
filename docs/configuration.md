@@ -57,7 +57,8 @@ REDIS_URL=redis://127.0.0.1:6379/0 VLLM_ARCHITECTURE_OVERRIDE=Gemma4ForCausalLM 
 | Env var | Default | What it does |
 | --- | --- | --- |
 | `OPEN_RL_TMP_DIR` | `/tmp/open-rl` | Root directory for adapter snapshots under `peft/` and saved states under `checkpoints/`. Required with `OPEN_RL_WORKER_MANAGER=scheduler`, set to the shared volume every worker pod mounts. |
-| `OPEN_RL_TRAIN_TOKEN_BUDGET` | `auto` | Maximum `batch_size * max_sequence_length` for padded trainer chunks inside one `forward_backward` request. `auto` uses the smaller of 16384 and the tokens whose activations fit in half of the free device memory, read at each request. A number is used as given; `0` runs one datum per pass. |
+| `OPEN_RL_TRAIN_TOKEN_BUDGET` | `auto` | Maximum `batch_size * max_sequence_length` for padded trainer chunks inside one `forward_backward` request. `auto` uses the smaller of 16384 and the tokens whose activations fit in half of the free device memory, read at each request; on TPU the memory probe is skipped and `auto` is 16384. A number is used as given; `0` runs one datum per pass. |
+| `OPEN_RL_DEVICE` | unset | Torch device for the trainer: `cuda`, `mps`, `cpu` or `tpu`. Unset picks the first available of `cuda`, `mps` and `cpu`. `tpu` is never picked automatically, and needs the `torch_tpu` package on a host with TPU chips; the API server sets it on TPU trainer pods. |
 | `TRAINER_CUDA_VISIBLE_DEVICES`, `SAMPLER_CUDA_VISIBLE_DEVICES` | unset | GPUs given to the trainer and sampler worker processes the local worker manager launches. |
 
 ## Worker manager
@@ -100,13 +101,67 @@ backend by default for physical checkpoint/restore.
 | `ENABLE_GCP_TRACE` | `0` | `1` exports OpenTelemetry traces to Google Cloud Trace. |
 | `ENABLE_CONSOLE_TRACE` | `0` | `1` prints trace spans to stdout for debugging. |
 
+## Choosing an accelerator
+
+A client picks the accelerator for a model's workers with two settings,
+`openrl.trainer_accel_prefs` and `openrl.sampler_accel_prefs`. Each takes a
+single value, `gpu` or `tpu`, and defaults to `gpu`. Pass them in the model's
+or session's `user_metadata` (`{"openrl.trainer_accel_prefs": "tpu"}`) or in
+`TINKER_TAGS` (`TINKER_TAGS="openrl.trainer_accel_prefs=tpu"`). The values are
+stored with the model when it is created and never change.
+
+A model with no preference runs on GPU. On a cluster with both GPU and TPU
+nodes a worker whose setting is `tpu` runs on a TPU node and every other
+worker on a GPU node; the scheduler never places a worker on the other kind of
+node. TPU and GPU LoRA jobs on the same base model get separate shared
+runtimes (the TPU one is named `tpu-<base model>`), so they never share a
+trainer or a sampler. A preference that no node can serve is not refused at
+`create_model`: the Workload waits for placement, since the TPU pool may be
+scaled to zero or still provisioning.
+
+TPU workers run only in scheduler mode on Kubernetes. The API server refuses a
+model that puts either worker of a full fine-tuning job on `tpu` unless
+`openrl.exclusive=true`, since TPU workers cannot be parked by the time slicer,
+and a `tpu` trainer with the `automodel` trainer backend. A full fine-tuning
+model with a `tpu` sampler always syncs weights with `openrl.weight_sync=full`:
+the TPU sampler reloads the whole checkpoint, since sparse deltas cannot patch
+its transposed weights. A job's own trainer image can run on TPU if it includes
+`torch_tpu`. The TPU trainer image sets torch_tpu's fused eager mode
+(`TORCH_TPU_DEFER_AND_FUSE=1`), which runs a training step about twice as fast
+as the default op-by-op mode and can be overridden via the TPU worker ConfigMap.
+TPU worker pods keep the programs torch_tpu
+compiles under `torchtpu-cache/` in `OPEN_RL_TMP_DIR`, so a trainer or sampler
+that meets a shape an earlier pod compiled loads the program instead of
+compiling it again. TPU samplers also share vLLM's compile cache under
+`vllm-cache/`, like GPU samplers; `VLLM_DISABLE_COMPILE_CACHE=1` in the TPU
+worker ConfigMap turns it off. A TPU sampler sizes vLLM's batch limits from
+its chip's HBM as torch_tpu reports it, the way a GPU sampler sizes them from
+its device memory.
+Cluster setup, node pools and the per-model knobs are in
+[OpenRL on GKE TPU nodes](setup/tpu-on-gke.md).
+
+The TPU sampler image installs the released `vllm-torchtpu` wheel, which serves
+both LoRA and full fine-tuning.
+
+In scheduler mode these variables on the API server set up the worker pods:
+
+| Env var | Default | What it does |
+| --- | --- | --- |
+| `OPEN_RL_TPU_TRAINER_IMAGE` | `ghcr.io/openrl-dev/openrl/tpu-trainer:latest` | Image for TPU trainer pods, built from `src/server/Dockerfile.tpu`. `k8s/deploy/base` pins it through the `open-rl-images` ConfigMap. |
+| `OPEN_RL_TPU_SAMPLER_IMAGE` | `ghcr.io/openrl-dev/openrl/tpu-sampler:latest` | Image for TPU sampler pods, built from `src/server/Dockerfile.tpu_sampler`, for both LoRA and full fine-tuning. Pinned by `k8s/deploy/base`. |
+| `OPEN_RL_GPU_WORKER_ENV_CONFIGMAP` | unset | ConfigMap whose entries become env vars on GPU worker pods. |
+| `OPEN_RL_TPU_WORKER_ENV_CONFIGMAP` | unset | ConfigMap whose entries become env vars on TPU worker pods: `VLLM_MAX_MODEL_LEN`, `VLLM_MAX_NUM_SEQS`, `OPEN_RL_TRAIN_TOKEN_BUDGET` and `VLLM_GPU_MEMORY_UTILIZATION` are the usual ones. Pods read it when they are created. |
+
 ## Kubernetes deployment
 
 On Kubernetes the release bundles set these variables. The API server runs with
 `REDIS_URL` and `OPEN_RL_WORKER_MANAGER=scheduler`; it creates a `Workload` for
 each trainer and sampler, and the OpenRL scheduler starts their pods. The API
 server writes each worker's environment into the `Workload`'s pod template, so
-there are no worker deployments to configure by hand.
+there are no worker deployments to configure by hand. Both release bundles
+(`openrl-lora.yaml` and `openrl-fft.yaml`) carry the GPU and TPU worker image
+variables from `k8s/deploy/base`, so the same deployment serves GPU-only,
+TPU-only, and mixed GPU+TPU clusters.
 
 ## Sampling pools
 

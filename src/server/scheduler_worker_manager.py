@@ -34,6 +34,7 @@ from typing import Any
 
 from kubernetes import client, config
 
+from server.accelerators import PodSpec, pod_spec
 from server.estimator import Footprint, footprint
 from server.lora_snapshots import snapshot_root
 from server.sampling_dispatcher import revision_file, tmp_root
@@ -87,6 +88,7 @@ class Worker:
   exclusive: bool
   meta: Any
   footprint: Footprint
+  pod_spec: PodSpec
   # GPUs the worker drives as one torchrun group.
   devices: int = 1
 
@@ -131,11 +133,12 @@ def describe_worker(model_id: str, role: str) -> Worker:
   base_model = base_model_of(meta, runtime)
   pool = meta.pool(runtime) if role == "sampler" else None
   exclusive = not meta.shares_gpu()
+  accelerator = meta.accelerator_for(role)
   devices = meta.trainer_device_count if role == "trainer" else 1
-  size = footprint(base_model, meta.fine_tuning_type, role)
+  size = footprint(base_model, meta.fine_tuning_type, role, accelerator)
   # Each torchrun rank is its own process with its own host memory.
   size = replace(size, host_request_bytes=size.host_request_bytes * devices, host_limit_bytes=size.host_limit_bytes * devices)
-  return Worker(role, runtime, base_model, is_lora, exclusive, meta, size, devices, pool=pool)
+  return Worker(role, runtime, base_model, is_lora, exclusive, meta, size, pod_spec(accelerator, role), devices, pool=pool)
 
 
 def pod_env(worker: Worker) -> list[dict[str, Any]]:
@@ -166,6 +169,11 @@ def pod_env(worker: Worker) -> list[dict[str, Any]]:
     values["VLLM_CACHE_ROOT"] = f"{tmp_dir}/vllm-cache"
     # Triton writes each kernel to a temp dir and renames it into place, so samplers can share one cache.
     values["TRITON_CACHE_DIR"] = f"{tmp_dir}/vllm-cache/triton"
+  # torch_tpu keeps compiled TPU programs on disk under this root, keyed by wheel fingerprint and program. On the
+  # shared volume a TPU worker loads what an earlier trainer or sampler compiled for the same shapes.
+  if worker.meta.accelerator_for(worker.role) == "tpu":
+    values["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] = f"{tmp_dir}/torchtpu-cache"
+  values.update(worker.pod_spec.env)
   # No other worker shares an exclusive worker's GPUs, so it never parks.
   if worker.exclusive:
     values["OPEN_RL_TIME_SLICING"] = "off"
@@ -180,14 +188,16 @@ def pod_env(worker: Worker) -> list[dict[str, Any]]:
 
 def worker_container(worker: Worker) -> tuple[str, list[str]]:
   """The image and command. An Automodel trainer, or one from an image the job
-  names, runs the python on its image's PATH."""
+  names, runs the python on its image's PATH. Automodel is GPU-only
+  (check_supported); a job's image for a TPU trainer must carry torch_tpu."""
   if worker.role == "trainer" and worker.meta.trainer_backend != "pytorch":
     image = worker.meta.trainer_image() or os.getenv("OPEN_RL_AUTOMODEL_IMAGE", "ghcr.io/openrl-dev/openrl/automodel:latest")
     if worker.devices > 1:
       torchrun = ["-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={worker.devices}"]
       return image, ["python", "-u", *torchrun, "-m", TRAINER_MODULE]
     return image, ["python", "-u", "-m", TRAINER_MODULE]
-  image = os.getenv("OPEN_RL_WORKER_IMAGE", "ghcr.io/openrl-dev/openrl/server:latest")
+  spec = worker.pod_spec
+  image = os.getenv(spec.image_env) or spec.default_image
   return image, ["uv", "run", "python", "-u", "-m", TRAINER_MODULE]
 
 
@@ -195,6 +205,7 @@ def pod_template(worker: Worker) -> dict[str, Any]:
   """The complete worker pod minus placement. Node selection and claims are
   the scheduler's; it rejects a template that carries them."""
   image, command = worker_container(worker)
+  spec = worker.pod_spec
   template = {
     "spec": {
       "restartPolicy": "OnFailure",
@@ -206,18 +217,23 @@ def pod_template(worker: Worker) -> dict[str, Any]:
           "args": worker_args(worker.runtime, worker.role, worker.is_lora),
           "env": pod_env(worker),
           "resources": worker.footprint.resources,
-          "volumeMounts": [{"name": "shared-storage", "mountPath": "/mnt/shared"}],
+          "volumeMounts": [{"name": "shared-storage", "mountPath": "/mnt/shared"}, *spec.volume_mounts],
         }
       ],
       "volumes": [
         {
           "name": "shared-storage",
           "persistentVolumeClaim": {"claimName": os.getenv("OPEN_RL_SHARED_PVC", "open-rl-shared-pvc")},
-        }
+        },
+        *spec.volumes,
       ],
-      "tolerations": [{"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}],
+      "tolerations": [{"key": spec.toleration_key, "operator": "Exists", "effect": "NoSchedule"}],
     },
   }
+
+  # Per-accelerator worker settings, so TPU tuning never reaches GPU workers.
+  if configmap := os.getenv(spec.env_configmap_env):
+    template["spec"]["containers"][0]["envFrom"] = [{"configMapRef": {"name": configmap}}]
 
   # NCCL moves data between ranks through /dev/shm, which is 64Mi by default.
   if worker.devices > 1:
@@ -348,6 +364,9 @@ def accelerator_spec(worker: Worker) -> dict[str, Any]:
 def workload_body(worker: Worker) -> dict[str, Any]:
   # A pool label marks a Workload whose pool has a dispatcher, which release_owner deletes with it.
   labels = {"app.kubernetes.io/managed-by": "open-rl-api-server", **(pool_labels("sampler", worker.pool) if worker.routed else {})}
+  accelerator = accelerator_spec(worker)
+  if worker.pod_spec.workload_type:
+    accelerator["type"] = worker.pod_spec.workload_type
   return {
     "apiVersion": f"{GROUP}/{VERSION}",
     "kind": "Workload",
@@ -358,7 +377,7 @@ def workload_body(worker: Worker) -> dict[str, Any]:
       "exclusive": worker.exclusive,
       "modelID": worker.runtime,
       "ownerID": worker.owner,
-      "accelerator": accelerator_spec(worker),
+      "accelerator": accelerator,
       "workerContainerName": "worker",
       "template": pod_template(worker),
     },

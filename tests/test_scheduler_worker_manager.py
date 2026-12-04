@@ -4,13 +4,14 @@ import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
 from server import api_server
 from server.estimator import footprint
-from server.model_metadata import TrainingModelMetadata, decode_model_metadata
+from server.model_metadata import TrainingModelMetadata, decode_model_metadata, pool_name
 from server.scheduler_worker_manager import GROUP, PLURAL, VERSION, SchedulerWorkerManager
 from server.store import InMemoryStateStore, InMemoryStore
 from server.worker_manager import owner_id
@@ -58,6 +59,12 @@ class FakeCustomObjectsApi:
     key, _, value = label_selector.partition("=")
     items = [body for name, body in sorted(self.existing.items()) if not key or body["metadata"]["labels"].get(key) == value]
     return {"items": items}
+
+
+def gpu_golden(role: str, tmp_dir: str) -> str:
+  """A GPU LoRA worker's Workload for Qwen/Qwen3-0.6B as JSON, captured before TPU workers existed."""
+  with open(Path(__file__).with_name("gpu_lora_workloads.json")) as f:
+    return json.dumps(json.load(f)[role]).replace("$OPEN_RL_TMP_DIR", tmp_dir)
 
 
 class FakeApi:
@@ -162,6 +169,154 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
     self.assertEqual(env["OPEN_RL_FINE_TUNING_TYPE"], "full")
     self.assertEqual(env["OPEN_RL_WORKLOAD_ID"], worker["metadata"]["name"])
 
+  def test_each_worker_is_sized_for_its_roles_accelerator(self) -> None:
+    meta = {"base_model": "Qwen/Qwen3-0.6B", "fine_tuning_type": "lora", "trainer_accel_prefs": "tpu", "sampler_accel_prefs": "gpu"}
+    s = self.store_with("job-tpu", meta)
+    with patch("server.worker_manager.get_state_store", return_value=s), patch.dict(os.environ, {"OPEN_RL_TPU_TRAINER_IMAGE": "tpu-trainer:1"}):
+      self.manager.ensure("job-tpu", "trainer")
+      self.manager.ensure("job-tpu", "sampler")
+
+    trainer, sampler = self.api.created
+    for worker, accelerator in ((trainer, "tpu"), (sampler, "gpu")):
+      fp = footprint("Qwen/Qwen3-0.6B", "lora", worker["spec"]["role"], accelerator=accelerator)
+      container = worker["spec"]["template"]["spec"]["containers"][0]
+      env = {e["name"]: e.get("value") for e in container["env"]}
+      self.assertEqual(container["resources"], fp.resources, accelerator)
+      self.assertEqual(env["OPEN_RL_ACCELERATOR_MEMORY"], str(fp.accelerator_bytes))
+    self.assertNotEqual(trainer["spec"]["template"]["spec"]["containers"][0]["resources"], footprint("Qwen/Qwen3-0.6B", "lora", "trainer").resources)
+
+  def test_a_default_model_is_sized_for_gpu(self) -> None:
+    s = self.store_with("job-gpu", {"base_model": "Qwen/Qwen3-0.6B", "fine_tuning_type": "lora"})
+    with patch("server.worker_manager.get_state_store", return_value=s):
+      self.manager.ensure("job-gpu", "trainer")
+
+    (worker,) = self.api.created
+    gpu = footprint("Qwen/Qwen3-0.6B", "lora", "trainer", accelerator="gpu")
+    self.assertEqual(worker["spec"]["template"]["spec"]["containers"][0]["resources"], gpu.resources)
+
+  def test_gpu_workloads_are_unchanged(self) -> None:
+    s = self.store_with("job", {"base_model": "Qwen/Qwen3-0.6B", "fine_tuning_type": "lora"})
+    with patch("server.worker_manager.get_state_store", return_value=s):
+      self.manager.ensure("job", "trainer")
+      self.manager.ensure("job", "sampler")
+
+    trainer, sampler = self.api.created
+    # Compared as JSON so key order counts too.
+    self.assertEqual(json.dumps(trainer), gpu_golden("trainer", self.tmp))
+    self.assertEqual(json.dumps(sampler), gpu_golden("sampler", self.tmp))
+
+  def tpu_workloads(self, env: dict[str, str] | None = None) -> tuple[dict, dict]:
+    meta = {"base_model": "Qwen/Qwen3-0.6B", "fine_tuning_type": "lora", "trainer_accel_prefs": "tpu", "sampler_accel_prefs": "tpu"}
+    s = self.store_with("job-tpu", meta)
+    images = {"OPEN_RL_TPU_TRAINER_IMAGE": "tpu-trainer:1", "OPEN_RL_TPU_SAMPLER_IMAGE": "tpu-sampler:1"}
+    with patch("server.worker_manager.get_state_store", return_value=s), patch.dict(os.environ, {**images, **(env or {})}):
+      self.manager.ensure("job-tpu", "trainer")
+      self.manager.ensure("job-tpu", "sampler")
+    trainer, sampler = self.api.created
+    return trainer, sampler
+
+  def test_tpu_lora_workers_have_their_own_runtime(self) -> None:
+    trainer, sampler = self.tpu_workloads()
+    owner = owner_id("tpu-Qwen/Qwen3-0.6B")
+    self.assertEqual(trainer["metadata"]["name"], f"lora-{owner}-0-trainer")
+    self.assertEqual(sampler["spec"]["ownerID"], owner)
+    self.assertEqual(sampler["metadata"]["labels"]["app.kubernetes.io/instance"], pool_name("tpu-Qwen/Qwen3-0.6B"))
+
+  def test_a_tpu_trainer_pod(self) -> None:
+    trainer, _ = self.tpu_workloads()
+    fp = footprint("Qwen/Qwen3-0.6B", "lora", "trainer", accelerator="tpu")
+    self.assertEqual(trainer["spec"]["accelerator"], {"type": "TPU", "mode": "SingleGPU", "memory": fp.accelerator})
+    template_spec = trainer["spec"]["template"]["spec"]
+    container = template_spec["containers"][0]
+    env = {e["name"]: e.get("value") for e in container["env"]}
+    self.assertEqual(container["image"], "tpu-trainer:1")
+    self.assertEqual(container["command"], ["uv", "run", "python", "-u", "-m", "server.training_requests_processor"])
+    self.assertEqual(env["OPEN_RL_DEVICE"], "tpu")
+    # Stays in Dockerfile.tpu so OPEN_RL_TPU_WORKER_ENV_CONFIGMAP (envFrom) can override it.
+    self.assertNotIn("TORCH_TPU_DEFER_AND_FUSE", env)
+    self.assertEqual(container["resources"], fp.resources)
+    self.assertEqual(template_spec["tolerations"], [{"key": "google.com/tpu", "operator": "Exists", "effect": "NoSchedule"}])
+    self.assertIn({"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "4Gi"}}, template_spec["volumes"])
+    self.assertIn({"name": "dshm", "mountPath": "/dev/shm"}, container["volumeMounts"])
+    self.assertIn({"name": "shared-storage", "mountPath": "/mnt/shared"}, container["volumeMounts"])
+    self.assertNotIn("envFrom", container)
+
+  def test_a_tpu_sampler_pod(self) -> None:
+    _, sampler = self.tpu_workloads()
+    fp = footprint("Qwen/Qwen3-0.6B", "lora", "sampler", accelerator="tpu")
+    self.assertEqual(sampler["spec"]["accelerator"], {"type": "TPU", "mode": "SingleGPU", "memory": fp.accelerator})
+    template_spec = sampler["spec"]["template"]["spec"]
+    container = template_spec["containers"][0]
+    env = {e["name"]: e.get("value") for e in container["env"]}
+    self.assertEqual(container["image"], "tpu-sampler:1")
+    # A shared LoRA sampler is a routed pool replica, as on GPU.
+    self.assertEqual(container["command"], ["uv", "run", "python", "-u", "-m", "server.vllm_serve"])
+    # OPEN_RL_DEVICE picks the trainer's device; the sampler image carries vLLM for TPU.
+    self.assertNotIn("OPEN_RL_DEVICE", env)
+    self.assertEqual(container["resources"], fp.resources)
+    self.assertEqual(template_spec["tolerations"], [{"key": "google.com/tpu", "operator": "Exists", "effect": "NoSchedule"}])
+    self.assertIn({"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "4Gi"}}, template_spec["volumes"])
+    self.assertIn({"name": "dshm", "mountPath": "/dev/shm"}, container["volumeMounts"])
+    self.assertIn({"name": "shared-storage", "mountPath": "/mnt/shared"}, container["volumeMounts"])
+
+  def test_tpu_placement_stays_out_of_the_template(self) -> None:
+    for worker in self.tpu_workloads():
+      template_spec = worker["spec"]["template"]["spec"]
+      for key in ("nodeSelector", "nodeName", "affinity", "resourceClaims"):
+        self.assertNotIn(key, template_spec)
+
+  def test_each_accelerator_reads_its_own_worker_configmap(self) -> None:
+    configmaps = {"OPEN_RL_GPU_WORKER_ENV_CONFIGMAP": "gpu-env", "OPEN_RL_TPU_WORKER_ENV_CONFIGMAP": "tpu-env"}
+    meta = {"base_model": "Qwen/Qwen3-0.6B", "fine_tuning_type": "lora", "trainer_accel_prefs": "tpu", "sampler_accel_prefs": "gpu"}
+    s = self.store_with("job-mixed", meta)
+    with (
+      patch("server.worker_manager.get_state_store", return_value=s),
+      patch.dict(os.environ, {"OPEN_RL_TPU_TRAINER_IMAGE": "tpu-trainer:1", **configmaps}),
+    ):
+      self.manager.ensure("job-mixed", "trainer")
+      self.manager.ensure("job-mixed", "sampler")
+
+    trainer, sampler = self.api.created
+    self.assertEqual(trainer["spec"]["template"]["spec"]["containers"][0]["envFrom"], [{"configMapRef": {"name": "tpu-env"}}])
+    self.assertEqual(sampler["spec"]["template"]["spec"]["containers"][0]["envFrom"], [{"configMapRef": {"name": "gpu-env"}}])
+
+  def test_no_worker_configmap_when_unset(self) -> None:
+    trainer, sampler = self.tpu_workloads({"OPEN_RL_GPU_WORKER_ENV_CONFIGMAP": "gpu-env"})
+    for worker in (trainer, sampler):
+      self.assertNotIn("envFrom", worker["spec"]["template"]["spec"]["containers"][0])
+
+  def test_tpu_workers_use_published_default_images_when_env_unset_or_empty(self) -> None:
+    meta = {"base_model": "Qwen/Qwen3-0.6B", "fine_tuning_type": "lora", "trainer_accel_prefs": "tpu", "sampler_accel_prefs": "tpu"}
+    for overrides in ({}, {"OPEN_RL_TPU_TRAINER_IMAGE": "", "OPEN_RL_TPU_SAMPLER_IMAGE": ""}):
+      with self.subTest(overrides=overrides):
+        api, k8s = FakeCustomObjectsApi(), FakeApi()
+        manager = SchedulerWorkerManager(custom_api=api, apps_api=k8s, networking_api=k8s)
+        s = self.store_with("job-tpu", meta)
+        env = {k: v for k, v in os.environ.items() if k not in {"OPEN_RL_TPU_TRAINER_IMAGE", "OPEN_RL_TPU_SAMPLER_IMAGE"}}
+        with patch("server.worker_manager.get_state_store", return_value=s), patch.dict(os.environ, {**env, **overrides}, clear=True):
+          manager.ensure("job-tpu", "trainer")
+          manager.ensure("job-tpu", "sampler")
+        trainer, sampler = api.created
+        self.assertEqual(trainer["spec"]["template"]["spec"]["containers"][0]["image"], "ghcr.io/openrl-dev/openrl/tpu-trainer:latest")
+        self.assertEqual(sampler["spec"]["template"]["spec"]["containers"][0]["image"], "ghcr.io/openrl-dev/openrl/tpu-sampler:latest")
+
+  def test_an_fft_tpu_sampler_pod_uses_the_tpu_sampler_image(self) -> None:
+    meta = {
+      "base_model": "Qwen/Qwen3-0.6B",
+      "fine_tuning_type": "full",
+      "exclusive": True,
+      "trainer_accel_prefs": "tpu",
+      "sampler_accel_prefs": "tpu",
+    }
+    s = self.store_with("job-fft", meta)
+    images = {"OPEN_RL_TPU_TRAINER_IMAGE": "tpu-trainer:1", "OPEN_RL_TPU_SAMPLER_IMAGE": "tpu-sampler:1"}
+    with patch("server.worker_manager.get_state_store", return_value=s), patch.dict(os.environ, images):
+      self.manager.ensure("job-fft", "trainer")
+      self.manager.ensure("job-fft", "sampler")
+    trainer, sampler = self.api.created
+    self.assertEqual(trainer["spec"]["template"]["spec"]["containers"][0]["image"], "tpu-trainer:1")
+    self.assertEqual(sampler["spec"]["template"]["spec"]["containers"][0]["image"], "tpu-sampler:1")
+
   def test_mutable_worker_images_use_the_requested_pull_policy(self) -> None:
     s = self.store_with("job-lora-1", {"base_model": "Qwen/Qwen2.5-0.5B", "fine_tuning_type": "lora"})
     with (
@@ -196,8 +351,23 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
     for pod in self.api.created:
       envs[pod["spec"]["role"]] = {e["name"]: e.get("value") for e in pod["spec"]["template"]["spec"]["containers"][0]["env"]}
     self.assertEqual(envs["sampler"]["VLLM_CACHE_ROOT"], f"{self.tmp}/vllm-cache")
+    for env in envs.values():
+      self.assertNotIn("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT", env)
     self.assertEqual(envs["sampler"]["TRITON_CACHE_DIR"], f"{self.tmp}/vllm-cache/triton")
     self.assertNotIn("VLLM_CACHE_ROOT", envs["trainer"])
+
+  def test_tpu_workers_keep_the_torch_tpu_compile_cache_on_the_shared_volume(self) -> None:
+    meta = {"base_model": "Qwen/Qwen3-0.6B", "fine_tuning_type": "lora", "trainer_accel_prefs": "tpu", "sampler_accel_prefs": "tpu"}
+    s = self.store_with("job-tpu", meta)
+    images = {"OPEN_RL_TPU_TRAINER_IMAGE": "tpu-trainer:1", "OPEN_RL_TPU_SAMPLER_IMAGE": "tpu-sampler:1"}
+    with patch("server.worker_manager.get_state_store", return_value=s), patch.dict(os.environ, images):
+      self.manager.ensure("job-tpu", "trainer")
+      self.manager.ensure("job-tpu", "sampler")
+
+    self.assertEqual(len(self.api.created), 2)
+    for pod in self.api.created:
+      env = {e["name"]: e.get("value") for e in pod["spec"]["template"]["spec"]["containers"][0]["env"]}
+      self.assertEqual(env["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"], f"{self.tmp}/torchtpu-cache")
 
   def test_a_bare_base_model_sampler_on_an_fft_deployment_is_fft_with_a_pool_apart_from_the_shared_lora_pool(self) -> None:
     s = self.store_with("job-lora-1", {"base_model": "Qwen/Qwen2.5-0.5B", "fine_tuning_type": "lora"})
@@ -405,6 +575,20 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
     self.assertNotIn("OPEN_RL_TRAINER_BACKEND", {e["name"] for e in t_container["env"]})
     self.assertNotEqual(sampler["spec"]["template"]["spec"]["containers"][0]["image"], "ghcr.io/org/trainer:1")
 
+  def test_a_job_image_can_run_a_tpu_trainer(self) -> None:
+    meta = {"base_model": "Qwen/Qwen3-0.6B", "fine_tuning_type": "lora", "trainer_backend": "ghcr.io/org/trainer:1", "trainer_accel_prefs": "tpu"}
+    s = self.store_with("job-img-tpu", meta)
+    with patch("server.worker_manager.get_state_store", return_value=s):
+      self.manager.ensure("job-img-tpu", "trainer")
+
+    (trainer,) = self.api.created
+    self.assertEqual(trainer["spec"]["accelerator"]["type"], "TPU")
+    template_spec = trainer["spec"]["template"]["spec"]
+    container = template_spec["containers"][0]
+    self.assertEqual(container["image"], "ghcr.io/org/trainer:1")
+    self.assertEqual({e["name"]: e.get("value") for e in container["env"]}["OPEN_RL_DEVICE"], "tpu")
+    self.assertEqual(template_spec["tolerations"][0]["key"], "google.com/tpu")
+
   def test_release_owner_deletes_a_shared_lora_pair_and_nothing_else(self) -> None:
     s = self.store_with("adapter", {"base_model": "Qwen/Qwen2.5-0.5B", "fine_tuning_type": "lora"})
     s.kv_store["open_rl:model_meta:other"] = json.dumps({"base_model": "Qwen/Qwen3-0.6B", "fine_tuning_type": "lora"})
@@ -592,6 +776,39 @@ class MixedSamplingSessionTest(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(lora["spec"]["template"]["spec"]["containers"][0]["command"], ["uv", "run", "python", "-u", "-m", "server.vllm_serve"])
     self.assertEqual(fft["spec"]["trainingKind"], "fft")
     self.assertEqual(fft["metadata"]["name"], "fft-fft-a-sampler")
+
+
+class SchedulerModeTpuModelTest(unittest.IsolatedAsyncioTestCase):
+  async def create_tpu_model(self, env: dict[str, str]) -> tuple[FakeCustomObjectsApi, InMemoryStore, str]:
+    store = InMemoryStore()
+    state = InMemoryStateStore()
+    api = FakeCustomObjectsApi()
+    with (
+      patch.dict(os.environ, {"REDIS_URL": "redis://localhost:6379", "OPEN_RL_TMP_DIR": tempfile.mkdtemp(), **env}),
+      patch("server.worker_manager.get_state_store", return_value=state),
+      patch.object(api_server, "store", store),
+      patch.object(api_server, "state", state),
+      patch.object(api_server, "get_store", return_value=store),
+      patch.object(api_server, "worker_manager", SchedulerWorkerManager(custom_api=api)),
+    ):
+      async with asgi_client() as client:
+        user_metadata = {"openrl.trainer_accel_prefs": "tpu", "openrl.sampler_accel_prefs": "tpu"}
+        created = await post_json(client, "create_model", {"base_model": "Qwen/Qwen3-0.6B", "user_metadata": user_metadata})
+    return api, store, created["request_id"]
+
+  async def test_a_tpu_model_gets_a_tpu_trainer(self) -> None:
+    api, _, _ = await self.create_tpu_model({"OPEN_RL_TPU_TRAINER_IMAGE": "tpu-trainer:1"})
+    (trainer,) = api.created
+    self.assertEqual(trainer["spec"]["accelerator"]["type"], "TPU")
+    self.assertEqual(trainer["spec"]["template"]["spec"]["containers"][0]["image"], "tpu-trainer:1")
+
+  async def test_a_tpu_model_uses_the_default_tpu_trainer_image_when_unset(self) -> None:
+    env = {k: v for k, v in os.environ.items() if k != "OPEN_RL_TPU_TRAINER_IMAGE"}
+    with patch.dict(os.environ, env, clear=True):
+      api, _, _ = await self.create_tpu_model({})
+    (trainer,) = api.created
+    self.assertEqual(trainer["spec"]["accelerator"]["type"], "TPU")
+    self.assertEqual(trainer["spec"]["template"]["spec"]["containers"][0]["image"], "ghcr.io/openrl-dev/openrl/tpu-trainer:latest")
 
 
 if __name__ == "__main__":

@@ -46,11 +46,14 @@ func CeilGiB(bytes int64) int64 {
 	return (bytes + GiB - 1) / GiB
 }
 
-// Node is one accelerator pool: hardware from the driver's ResourceSlice,
-// policy from the operator's node labels.
+// Node is one accelerator pool: hardware from the driver's ResourceSlice or,
+// for a TPU node, from the node itself; policy from the operator's node labels.
 type Node struct {
 	Name string
-	// DeviceCount and DeviceMemoryBytes come from the DRA driver.
+	// Type is the accelerator type of the node's devices.
+	Type string
+	// DeviceCount and DeviceMemoryBytes come from the DRA driver, or for a TPU
+	// node from its allocatable chips and the per-chip memory table.
 	DeviceCount       int
 	DeviceMemoryBytes int64
 	// HostMemoryBytes is the node's allocatable memory, which bounds how many
@@ -64,10 +67,17 @@ type Node struct {
 	// Roles is the set of worker roles the operator allowed on this pool.
 	Roles   map[string]bool
 	Product string
+	// Selector is the node labels a pod must select to land on this pool's
+	// hardware shape. Set for pools placed without a claim.
+	Selector map[string]string
 }
 
 // Accepts reports whether the operator allowed this role on this pool.
 func (n *Node) Accepts(role string) bool { return n.Roles[role] }
+
+// Serves reports whether this pool may host the request: its accelerator
+// type matches and the operator allowed its role.
+func (n *Node) Serves(req Request) bool { return n.Type == req.Type && n.Accepts(req.Role) }
 
 // Describe renders the pool's hardware for an error message.
 func (n *Node) Describe() string {
@@ -159,6 +169,18 @@ func NewFleet() *Fleet {
 	return &Fleet{Nodes: map[string]*Node{}, Claims: map[string]*Claim{}}
 }
 
+// Capacity is how many nodes and devices of one accelerator type the fleet
+// holds, whatever their role or occupancy.
+func (f *Fleet) Capacity(accelType string) (nodes, devices int) {
+	for _, node := range f.Nodes {
+		if node.Type == accelType {
+			nodes++
+			devices += node.DeviceCount
+		}
+	}
+	return nodes, devices
+}
+
 // NodeHostBytes is the host memory every worker already assigned to this
 // node's claims will request from it. Summed across claims, because the
 // node's allocatable memory is one pool however many claims sit on it.
@@ -181,6 +203,8 @@ type Request struct {
 	Shareable bool
 	// Role selects node pools and nothing else; it does not partition claims.
 	Role string
+	// Type is the accelerator type; only nodes of this type are considered.
+	Type string
 	// Memory is the total accelerator memory the worker needs, across however
 	// many devices it ends up on.
 	Memory int64
@@ -281,7 +305,7 @@ func (r Request) TotalBytes() int64 {
 func candidateNodes(req Request, fleet *Fleet) map[string]int {
 	fits := map[string]int{}
 	for name, node := range fleet.Nodes {
-		if !node.Accepts(req.Role) {
+		if !node.Serves(req) {
 			continue
 		}
 		if count := req.DevicesOn(node); count > 0 {
@@ -319,7 +343,7 @@ func SelectClaim(req Request, fleet *Fleet) *Claim {
 	var best *Claim
 	for _, claim := range fleet.Claims {
 		node := fleet.Nodes[claim.Node]
-		if !claim.Shareable() || !claim.Allocated() || node == nil || !node.Accepts(req.Role) {
+		if !claim.Shareable() || !claim.Allocated() || node == nil || !node.Serves(req) {
 			continue
 		}
 		if claim.DeviceCount != 1 || req.DevicesOn(node) != 1 {
@@ -361,7 +385,7 @@ func claimLess(a, b *Claim) bool {
 func Explain(req Request, fleet *Fleet, detail string) string {
 	var pools []*Node
 	for _, node := range fleet.Nodes {
-		if node.Accepts(req.Role) {
+		if node.Serves(req) {
 			pools = append(pools, node)
 		}
 	}
@@ -369,7 +393,11 @@ func Explain(req Request, fleet *Fleet, detail string) string {
 	var reason string
 	switch {
 	case len(pools) == 0:
-		reason = fmt.Sprintf("NoCapacity: no enabled node accepts %s workers", req.Role)
+		if nodes, _ := fleet.Capacity(req.Type); nodes == 0 {
+			reason = fmt.Sprintf("NoCapacity: no enabled node has %s devices", req.Type)
+		} else {
+			reason = fmt.Sprintf("NoCapacity: no enabled node accepts %s workers", req.Role)
+		}
 	case len(candidateNodes(req, fleet)) > 0:
 		// The hardware exists; it is busy. Retrying is the right move.
 		reason = "WaitingForCapacity: a pool fits this workload but none has a free seat or a free accelerator"

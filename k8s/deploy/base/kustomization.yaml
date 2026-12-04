@@ -22,6 +22,8 @@ configMapGenerator:
     literals:
       - worker=ghcr.io/openrl-dev/openrl/server:latest
       - dispatcher=ghcr.io/openrl-dev/openrl/api-server:latest
+      - tpu-trainer=ghcr.io/openrl-dev/openrl/tpu-trainer:latest
+      - tpu-sampler=ghcr.io/openrl-dev/openrl/tpu-sampler:latest
 
 # Dynamic worker images receive the same image transformations as containers.
 configurations:

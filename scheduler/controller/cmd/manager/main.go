@@ -121,6 +121,7 @@ func main() {
 		Namespace:               namespace,
 		DeviceClass:             deviceClass,
 		DeviceDriver:            deviceDriver,
+		TPUMemory:               controller.DefaultTPUMemory,
 		RetryInterval:           retryInterval,
 		PlacementTimeout:        placementTimeout,
 		PlacementStrategy:       parsedStrategy,
@@ -142,7 +143,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	setupLog.Info("placing workers", "namespace", namespace, "deviceClass", deviceClass, "deviceDriver", deviceDriver, "strategy", strategy, "maxSeatsPerClaim", maxSeats)
+	setupLog.Info("placing workers", "namespace", namespace, "deviceClass", deviceClass, "deviceDriver", deviceDriver,
+		"strategy", strategy, "maxSeatsPerClaim", maxSeats)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "manager exited")
 		os.Exit(1)

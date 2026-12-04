@@ -52,6 +52,16 @@ def split_stop(stop: str | Sequence[str] | Sequence[int] | None) -> tuple[list[s
   return (strings or None), (token_ids or None)
 
 
+def on_tpu_platform() -> bool:
+  """Whether vLLM runs on the out-of-tree TPU platform. Its worker has no weight-transfer methods, and it compiles its
+  own programs instead of capturing CUDA graphs."""
+  try:
+    from vllm.platforms import current_platform
+  except ImportError:
+    return False
+  return current_platform.is_out_of_tree() and current_platform.device_type == "tpu"
+
+
 def gpu_memory_utilization() -> float:
   """vLLM's share of the device: an explicit VLLM_GPU_MEMORY_UTILIZATION, else 0.90.
 
@@ -101,11 +111,13 @@ def cudagraph_capture_sizes(max_num_seqs: int) -> list[int]:
 
 
 def detected_device_memory_bytes() -> int:
+  """Memory of the accelerator this process runs on, read from its torch device module (torch.cuda, torch.tpu), else 0."""
   try:
     import torch
 
-    if torch.cuda.is_available():
-      return int(torch.cuda.get_device_properties(0).total_memory)
+    device = torch.accelerator.current_accelerator(check_available=True)
+    if device is not None:
+      return int(torch.get_device_module(device).get_device_properties(0).total_memory)
   except Exception:
     pass
   return 0
@@ -133,12 +145,14 @@ def engine_args(is_lora: bool, sleep_mode: bool = False) -> dict[str, Any]:
   # A checkpoint's generation_config.json could add sampling params the client never asked for, such as a repetition penalty.
   args["generation_config"] = "vllm"
   args["max_model_len"] = int(os.getenv("VLLM_MAX_MODEL_LEN", "8192"))
+  # With vLLM's default of 20, the runner also computes a top-20 over the vocabulary on every decode step which is not needed for OpenRL.
+  args["max_logprobs"] = 0
   # vLLM's own default of 0.92 has run FFT delta applies out of memory on an L4.
   args["gpu_memory_utilization"] = gpu_memory_utilization()
   args.update(sampler_batch_limits())
   if os.getenv("VLLM_ENFORCE_EAGER", "0") == "1":
     args["enforce_eager"] = True
-  else:
+  elif not on_tpu_platform():
     args["compilation_config"] = {"cudagraph_capture_sizes": cudagraph_capture_sizes(args["max_num_seqs"])}
   args.update(text_only_engine_kwargs())
   if architecture := os.getenv("VLLM_ARCHITECTURE_OVERRIDE"):
@@ -147,6 +161,9 @@ def engine_args(is_lora: bool, sleep_mode: bool = False) -> dict[str, Any]:
     args.update(enable_lora=True, max_loras=int(os.getenv("VLLM_MAX_LORAS", "8")), max_lora_rank=int(os.getenv("VLLM_MAX_LORA_RANK", "64")))
   else:
     args["weight_transfer_config"] = {"backend": "delta_snapshot"}
+    # vLLM refuses an extension that redefines a worker's methods, so only the TPU worker gets it.
+    if on_tpu_platform():
+      args["worker_extension_cls"] = "server.tpu_worker_extension.TPUWeightTransferExtension"
   if sleep_mode:
     args["enable_sleep_mode"] = True
   return args

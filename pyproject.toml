@@ -63,6 +63,23 @@ vllm = [
     # fresh pod, ~30 minutes at MAX_JOBS=4.
     "flashinfer-jit-cache==0.7.0.post1; sys_platform == 'linux'",
 ]
+# TPU trainer. torch-tpu pairs with CPU torch; 2.13.0 is the torch the TPU
+# vLLM release pins, so both TPU images resolve one torch. The sampler's
+# torch-tpu is the one vllm-torchtpu pins, which can trail this one.
+tpu = [
+    "datasets",
+    "numpy",
+    "peft",
+    "torch==2.13.0",
+    "torch-tpu==0.3.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "transformers>=5.5.4",
+]
+# TPU sampler: vLLM for TPU from PyPI (torch-tpu, CPU torch, JAX and libtpu).
+tpu-sampler = [
+    "torch==2.13.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "torchvision==0.28.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "vllm-torchtpu==0.33.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
 # Kubernetes cluster mode: the k8s API client used to launch FFT worker pods.
 cluster = [
     "google-auth",
@@ -95,6 +112,34 @@ conflicts = [
         { extra = "cpu" },
         { extra = "vllm" },
     ],
+    [
+        { extra = "tpu" },
+        { extra = "cpu" },
+    ],
+    [
+        { extra = "tpu" },
+        { extra = "gpu" },
+    ],
+    [
+        { extra = "tpu" },
+        { extra = "vllm" },
+    ],
+    [
+        { extra = "tpu-sampler" },
+        { extra = "cpu" },
+    ],
+    [
+        { extra = "tpu-sampler" },
+        { extra = "gpu" },
+    ],
+    [
+        { extra = "tpu-sampler" },
+        { extra = "vllm" },
+    ],
+    [
+        { extra = "tpu-sampler" },
+        { extra = "tpu" },
+    ],
 ]
 
 [[tool.uv.index]]
@@ -126,8 +171,11 @@ url = "https://flashinfer.ai/whl/cu129"
 
 [tool.uv.sources]
 # Pick the torch build from the user-facing cpu/gpu extras; vllm always uses CUDA torch.
+# The TPU trainer uses the CPU build.
 torch = [
     { index = "torch-cpu", extra = "cpu" },
+    { index = "torch-cpu", extra = "tpu" },
+    { index = "torch-cpu", extra = "tpu-sampler" },
     { index = "torch-gpu", extra = "gpu", marker = "sys_platform == 'linux'" },
     { index = "torch-gpu", extra = "vllm", marker = "sys_platform == 'linux'" },
 ]
@@ -135,6 +183,7 @@ torchaudio = [
     { index = "torch-gpu", extra = "vllm", marker = "sys_platform == 'linux'" },
 ]
 torchvision = [
+    { index = "torch-cpu", extra = "tpu-sampler" },
     { index = "torch-gpu", extra = "gpu", marker = "sys_platform == 'linux'" },
     { index = "torch-gpu", extra = "vllm", marker = "sys_platform == 'linux'" },
 ]

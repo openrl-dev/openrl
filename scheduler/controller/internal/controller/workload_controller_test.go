@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -171,6 +172,8 @@ func newReconciler(t *testing.T, objects ...client.Object) *WorkloadReconciler {
 		// The scripted tests reason about one dedicated claim per worker, so
 		// they pin spread. Binpack tests set it explicitly; the storm runs both.
 		PlacementStrategy: placement.StrategySpread,
+		// The built-in TPU defaults, as main.go sets them.
+		TPUMemory: DefaultTPUMemory,
 	}
 }
 
@@ -1311,6 +1314,46 @@ func TestMultiGPUWorkloadCutsAnExactCountExclusiveClaim(t *testing.T) {
 	waiting := getWorker(t, r, "tp4")
 	if waiting.Status.ClaimName != "" || !strings.Contains(waiting.Status.Reason, "4 device(s)") {
 		t.Fatalf("status = %+v, want no claim and a reason naming four devices", waiting.Status)
+	}
+}
+
+func claimFor(t *testing.T, r *WorkloadReconciler, worker string) *resourcev1.ResourceClaim {
+	t.Helper()
+	var claim resourcev1.ResourceClaim
+	if err := r.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: claimOf(t, r, worker)}, &claim); err != nil {
+		t.Fatalf("claim of %s: %v", worker, err)
+	}
+	return &claim
+}
+
+// The claim for a workload that names no type is byte-identical to the one
+// cut before types existed: the GPU class, the GPU driver's CEL domain, the
+// same tiers. A TPU node in the fleet changes nothing.
+func TestUntypedWorkloadClaimIsUnchanged(t *testing.T) {
+	objects := enabledNode()
+	node := objects[0].(*corev1.Node).DeepCopy()
+	slice := objects[1].(*resourcev1.ResourceSlice).DeepCopy()
+	node.Name, slice.Name = "node-b", "slice-b"
+	slice.Spec.NodeName, slice.Spec.Pool.Name = &node.Name, node.Name
+	for i := range slice.Spec.Devices {
+		slice.Spec.Devices[i].Capacity["memory"] = resourcev1.DeviceCapacity{Value: resource.MustParse("48Gi")}
+	}
+	objects = append(objects, node, slice, worker("w-a", "model-a", openrlv1alpha1.RoleTrainer, "40Gi"))
+	r := newReconciler(t, append(objects, tpuNode("tpu-a", "tpu-v6e-slice")...)...)
+
+	runReconcile(t, r, "w-a")
+	claim := claimFor(t, r, "w-a")
+	got, err := json.Marshal(struct {
+		Labels map[string]string
+		Spec   resourcev1.ResourceClaimSpec
+	}{claim.Labels, claim.Spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Captured from the scheduler before accelerator types were added.
+	const want = `{"Labels":{"openrl.io/managed":"true"},"Spec":{"devices":{"requests":[{"name":"gpu","firstAvailable":[{"name":"t1x48","deviceClassName":"gpu.nvidia.com","selectors":[{"cel":{"expression":"device.capacity[\"gpu.nvidia.com\"].memory.compareTo(quantity(\"42949672960\")) \u003e= 0 \u0026\u0026 device.capacity[\"gpu.nvidia.com\"].memory.compareTo(quantity(\"48Gi\")) \u003c= 0"}}],"allocationMode":"ExactCount","count":1},{"name":"t1x96","deviceClassName":"gpu.nvidia.com","selectors":[{"cel":{"expression":"device.capacity[\"gpu.nvidia.com\"].memory.compareTo(quantity(\"42949672960\")) \u003e= 0 \u0026\u0026 device.capacity[\"gpu.nvidia.com\"].memory.compareTo(quantity(\"96Gi\")) \u003c= 0"}}],"allocationMode":"ExactCount","count":1}]}]}}}`
+	if string(got) != want {
+		t.Errorf("claim changed:\n got %s\nwant %s", got, want)
 	}
 }
 

@@ -1,5 +1,5 @@
 .PHONY: server test lint fmt help render release-bundle push-vm pull-vm cluster-eval perf-compare \
-	cloud-build-api-server cloud-build-server cloud-build-client \
+	cloud-build-api-server cloud-build-server cloud-build-client cloud-build-tpu-trainer cloud-build-tpu-sampler \
 	cloud-deploy-api-server cloud-deploy-server \
 	cloud-rollout-api-server cloud-rollout-server cloud-rollout \
 	kind-host-setup kind-create kind-api-server kind-deploy \
@@ -19,7 +19,7 @@ HOST           ?= 127.0.0.1
 PORT           ?= 23500
 # The fully qualified base URL used by local CLI tools and clients
 BASE_URL       ?= http://$(HOST):$(PORT)
-UNIT_TESTS ?= tests.test_session_lifecycle tests.test_proto_codec tests.test_forward_only tests.test_fft_batch_failure tests.test_api_server_paths tests.test_accel_timeslicer tests.test_trainer_optimizer_correctness tests.test_trainer_logprob_chunks tests.test_worker_manager tests.test_scheduler_worker_manager tests.test_estimator tests.test_redis_store tests.test_cluster_eval_script tests.test_perf_compare_script tests.test_delta_weight_sync tests.test_diffing_backends tests.test_sampler_weight_rotation tests.test_sampler_batch_limits tests.test_commands tests.test_weight_sync_config tests.test_exclusive_trainer tests.test_delete_model tests.test_automodel_worker tests.test_worker_thread_device tests.test_trainer_data_parallel tests.test_openrl_status tests.test_skill_docs tests.test_trainer_ready tests.test_sampling_store tests.test_lora_snapshots tests.test_lora_runtime_slots tests.test_prefetch tests.test_pool_accept tests.test_sampling_dispatcher tests.test_vllm_sampler tests.test_vllm_options tests.test_observability tests.test_telemetry
+UNIT_TESTS ?= tests.test_session_lifecycle tests.test_proto_codec tests.test_forward_only tests.test_fft_batch_failure tests.test_api_server_paths tests.test_accel_timeslicer tests.test_trainer_optimizer_correctness tests.test_trainer_logprob_chunks tests.test_worker_manager tests.test_scheduler_worker_manager tests.test_estimator tests.test_redis_store tests.test_cluster_eval_script tests.test_perf_compare_script tests.test_delta_weight_sync tests.test_diffing_backends tests.test_sampler_weight_rotation tests.test_sampler_batch_limits tests.test_commands tests.test_weight_sync_config tests.test_exclusive_trainer tests.test_delete_model tests.test_automodel_worker tests.test_worker_thread_device tests.test_trainer_data_parallel tests.test_openrl_status tests.test_skill_docs tests.test_trainer_ready tests.test_sampling_store tests.test_lora_snapshots tests.test_prefetch tests.test_pool_accept tests.test_sampling_dispatcher tests.test_vllm_sampler tests.test_vllm_options tests.test_observability tests.test_accelerators tests.test_trainer_shape_bucketing tests.test_trainer_padding tests.test_device tests.test_tpu_weights tests.test_training_e2e_script tests.test_sampler_engine_kwargs tests.test_lora_runtime_slots tests.test_telemetry
 # Only forward BASE_URL to e2e when the user supplied it. The Makefile default
 # is for local CLI usage; e2e should start its own backend by default.
 TRAINING_TEST_BASE_URL ?= $(if $(filter environment command line,$(origin BASE_URL)),$(BASE_URL),)
@@ -116,7 +116,7 @@ test:
 
 .PHONY: test-weight-transfer
 test-weight-transfer:
-	uv run --frozen --extra vllm --extra gpu --extra cluster python -m unittest tests.test_delta_weight_transfer_engine tests.test_delta_weight_sync tests.test_weight_sync_config tests.test_weight_transfer_gpu
+	uv run --frozen --extra vllm --extra gpu --extra cluster python -m unittest tests.test_delta_weight_transfer_engine tests.test_delta_weight_sync tests.test_weight_sync_config tests.test_weight_transfer_gpu tests.test_tpu_worker_extension
 
 lint:
 	uv run --extra dev ruff check .
@@ -141,14 +141,21 @@ build-images: require-gcp-project
 	DOCKER_BUILDKIT=1 docker build -t $(CLOUD_REGISTRY)/open-rl-server:$(IMAGE_TAG) -f src/server/Dockerfile .
 	DOCKER_BUILDKIT=1 docker build --build-arg OPEN_RL_VERSION=$(IMAGE_TAG) -t $(CLOUD_REGISTRY)/open-rl-api-server:$(IMAGE_TAG) -f src/server/Dockerfile.api_server .
 	DOCKER_BUILDKIT=1 docker build -t $(CLOUD_REGISTRY)/open-rl-client:$(IMAGE_TAG) -f src/server/Dockerfile.client .
+	DOCKER_BUILDKIT=1 docker build -t $(CLOUD_REGISTRY)/open-rl-tpu-sampler:$(IMAGE_TAG) -f src/server/Dockerfile.tpu_sampler .
+	DOCKER_BUILDKIT=1 docker build -t $(CLOUD_REGISTRY)/open-rl-tpu-trainer:$(IMAGE_TAG) -f src/server/Dockerfile.tpu .
 
 push-images: require-gcp-project
 	docker push $(CLOUD_REGISTRY)/open-rl-server:$(IMAGE_TAG)
 	docker push $(CLOUD_REGISTRY)/open-rl-api-server:$(IMAGE_TAG)
 	docker push $(CLOUD_REGISTRY)/open-rl-client:$(IMAGE_TAG)
+	docker push $(CLOUD_REGISTRY)/open-rl-tpu-sampler:$(IMAGE_TAG)
+	docker push $(CLOUD_REGISTRY)/open-rl-tpu-trainer:$(IMAGE_TAG)
 	kubectl set image deployment/open-rl-api-server api-server=$(CLOUD_REGISTRY)/open-rl-api-server:$(IMAGE_TAG) 2>/dev/null || true
 	kubectl set image daemonset/open-rl-accel-timeslicer accel-timeslicer=$(CLOUD_REGISTRY)/open-rl-server:$(IMAGE_TAG) 2>/dev/null || true
-	kubectl set env deployment/open-rl-api-server OPEN_RL_WORKER_IMAGE=$(CLOUD_REGISTRY)/open-rl-server:$(IMAGE_TAG) 2>/dev/null || true
+	kubectl set env deployment/open-rl-api-server \
+	  OPEN_RL_WORKER_IMAGE=$(CLOUD_REGISTRY)/open-rl-server:$(IMAGE_TAG) \
+	  OPEN_RL_TPU_TRAINER_IMAGE=$(CLOUD_REGISTRY)/open-rl-tpu-trainer:$(IMAGE_TAG) \
+	  OPEN_RL_TPU_SAMPLER_IMAGE=$(CLOUD_REGISTRY)/open-rl-tpu-sampler:$(IMAGE_TAG) 2>/dev/null || true
 
 # --- Cloud Build ------------------------------------------------------------
 # Builds in GCP instead of locally: `gcloud builds submit` uploads only the
@@ -160,6 +167,8 @@ push-images: require-gcp-project
 #                                #   k8s_worker_manager.py, store.py
 #   make cloud-rollout-server    # CUDA worker image, ~20-40 min
 #   make cloud-rollout           # both, plus the client image
+#   make cloud-build-tpu-trainer # TPU trainer image
+#   make cloud-build-tpu-sampler # TPU sampler image
 #
 # Tag for cloud-built images. A dirty tree gets a unique -dev<stamp> suffix so
 # uncommitted work never reuses the committed sha's tag, and so the kubelet is
@@ -188,6 +197,12 @@ cloud-build-automodel: require-gcp-project
 
 cloud-build-client: require-gcp-project
 	$(CLOUD_BUILD) --substitutions=_IMAGE=$(CLOUD_REGISTRY)/open-rl-client,_DOCKERFILE=src/server/Dockerfile.client,_TAG=$(CLOUD_IMAGE_TAG) .
+
+cloud-build-tpu-trainer: require-gcp-project
+	$(CLOUD_BUILD) --substitutions=_IMAGE=$(CLOUD_REGISTRY)/open-rl-tpu-trainer,_DOCKERFILE=src/server/Dockerfile.tpu,_TAG=$(CLOUD_IMAGE_TAG) .
+
+cloud-build-tpu-sampler: require-gcp-project
+	$(CLOUD_BUILD) --substitutions=_IMAGE=$(CLOUD_REGISTRY)/open-rl-tpu-sampler,_DOCKERFILE=src/server/Dockerfile.tpu_sampler,_TAG=$(CLOUD_IMAGE_TAG) .
 
 # Point the running workloads at the freshly built tag. Split from the build
 # steps so a tag built earlier can be re-deployed with
@@ -324,7 +339,7 @@ dashboard-apply:
 # Images published by .github/workflows/build-and-push.yml. The names must match
 # the manifests exactly or the pin silently does nothing.
 IMAGE_REPO     ?= ghcr.io/openrl-dev/openrl
-RELEASE_IMAGES ?= server api-server client scheduler
+RELEASE_IMAGES ?= server api-server client scheduler tpu-trainer tpu-sampler
 # Gitignored; the release job uploads everything in here.
 DIST_DIR       ?= dist
 # Optional storage class and size for the shared volume (open-rl-shared-pvc);

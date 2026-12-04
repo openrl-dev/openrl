@@ -20,6 +20,7 @@ Examples:
   uv run --extra gpu python scripts/run_training_e2e.py scenario=tiny-lora
   uv run --extra gpu python scripts/run_training_e2e.py scenario=tiny-rl steps=4
   uv run --extra gpu python scripts/run_training_e2e.py scenario=lora-textsql
+  uv run --extra cpu python scripts/run_training_e2e.py scenario=tiny-lora base_url=http://127.0.0.1:23500 accelerator=tpu
   uv run --extra gpu python scripts/run_training_e2e.py scenario=fft-gsm8k extra='batch=2 rank=32'
   uv run --extra gpu python scripts/run_training_e2e.py scenario=fft-textsql-rl-x2 steps=40 \
       base_model=google/gemma-4-e2b extra_a='rl.learning_rate=1e-6' extra_b='rl.learning_rate=5e-6'
@@ -28,7 +29,11 @@ The example scripts validate their own results and exit nonzero on failure.
 `base_url=...` targets an existing backend instead of starting one. `steps=N`
 sets the example's step count and `extra='k=v ...'` forwards additional chz
 overrides to it; two-job scenarios also take `extra_a=` / `extra_b=`, applied on
-top of `extra=` to job-a / job-b only. The examples uv environment is kept separate from the root
+top of `extra=` to job-a / job-b only. `accelerator=tpu` adds
+openrl.trainer_accel_prefs=tpu and openrl.sampler_accel_prefs=tpu to the
+examples' TINKER_TAGS; TPU workers run only in scheduler mode, so pair it with
+`base_url=...` pointing at a scheduler-mode backend rather than local startup.
+The examples uv environment is kept separate from the root
 server/eval uv environment; override that path with
 OPEN_RL_EXAMPLES_UV_PROJECT_ENVIRONMENT if needed.
 """
@@ -112,6 +117,8 @@ class RunConfig:
   host: str = "127.0.0.1"
   port: int | None = None
   uv_extra: str = "gpu"
+  # tpu asks the API server for TPU trainers and samplers through TINKER_TAGS.
+  accelerator: Literal["gpu", "tpu"] = "gpu"
   eval_uv_extra: str = "vllm"
   log_dir: str = "/tmp/open-rl-training-tests"
   startup_timeout: float = 300.0
@@ -348,6 +355,12 @@ def set_settings(env: dict[str, str], **settings: str | None) -> None:
     env.pop("TINKER_TAGS", None)
 
 
+def with_accelerator_tags(env: dict[str, str], accelerator: str) -> None:
+  """Ask the API server for TPU workers through the accel prefs settings. gpu is the server's default."""
+  if accelerator != "gpu":
+    set_settings(env, trainer_accel_prefs=accelerator, sampler_accel_prefs=accelerator)
+
+
 def examples_env(config: RunConfig) -> dict[str, str]:
   env = os.environ.copy()
   env["OPEN_RL_TMP_DIR"] = str(open_rl_tmp_dir(config))
@@ -365,6 +378,7 @@ def examples_env(config: RunConfig) -> dict[str, str]:
   set_settings(env, fine_tuning_type=fine_tuning_type, weight_sync=weight_sync, recipe=recipe)
   existing_path = env.get("PYTHONPATH", "")
   env["PYTHONPATH"] = f"examples:{existing_path}" if existing_path else "examples"
+  with_accelerator_tags(env, config.accelerator)
   return env
 
 

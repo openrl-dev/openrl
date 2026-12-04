@@ -130,6 +130,66 @@ class ErrorShapeTest(ApiServerTest):
     self.assertEqual((unchanged.status_code, unchanged.body), (304, b""))
 
 
+class AccelPrefsTest(ApiServerTest):
+  """The client's openrl.trainer_accel_prefs and openrl.sampler_accel_prefs
+  settings; the model's metadata record keeps them."""
+
+  def setUp(self) -> None:
+    super().setUp()
+    self.enterContext(patch("server.worker_manager.get_state_store", return_value=api_server.state))
+    self.enterContext(patch.object(api_server, "worker_manager", RuntimeManager()))
+
+  def metadata(self, response) -> dict:
+    return json.loads(api_server.state.get_value_sync(f"open_rl:model_meta:{response.json()['request_id']}"))
+
+  def prefs(self, response) -> tuple[str, str]:
+    meta = self.metadata(response)
+    return meta["trainer_accel_prefs"], meta["sampler_accel_prefs"]
+
+  def test_gpu_by_default(self) -> None:
+    self.assertEqual(self.prefs(self.post("create_model", {"base_model": "m"})), ("gpu", "gpu"))
+
+  def test_prefs_come_from_tags_and_user_metadata(self) -> None:
+    session_id = self.post("create_session", {"tags": ["openrl.trainer_accel_prefs=tpu"]}).json()["session_id"]
+    response = self.post("create_model", {"base_model": "m", "session_id": session_id, "user_metadata": {"openrl.sampler_accel_prefs": " TPU "}})
+    self.assertEqual(self.prefs(response), ("tpu", "tpu"))
+
+  def test_unknown_accelerators_and_lists_are_refused(self) -> None:
+    for value in ("cuda", "tpu,gpu", "tpu|gpu", ["tpu"]):
+      with self.subTest(value=value):
+        response = self.post("create_model", {"base_model": "m", "user_metadata": {"openrl.trainer_accel_prefs": value}})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("openrl.trainer_accel_prefs: Input should be 'gpu' or 'tpu'", response.json()["error"])
+
+  def test_shared_full_fine_tuning_on_tpu_is_refused(self) -> None:
+    with patch.dict(os.environ, {"OPEN_RL_ENABLE_FFT": "true"}):
+      response = self.post(
+        "create_model",
+        {"base_model": "m", "user_metadata": {"openrl.fine_tuning_type": "full", "openrl.sampler_accel_prefs": "tpu"}},
+      )
+    self.assertEqual(response.status_code, 400)
+    self.assertIn("needs openrl.exclusive=true", response.json()["error"])
+
+  def test_tpu_preferences_are_refused_without_a_pod_worker_manager(self) -> None:
+    cases = (
+      ("static", None, {"openrl.trainer_accel_prefs": "tpu"}),
+      ("static-sampler", None, {"openrl.sampler_accel_prefs": "tpu"}),
+      ("local-lora", object.__new__(LocalWorkerManager), {"openrl.trainer_accel_prefs": "tpu"}),
+      (
+        "local-exclusive-fft",
+        object.__new__(LocalWorkerManager),
+        {"openrl.fine_tuning_type": "full", "openrl.exclusive": "true", "openrl.sampler_accel_prefs": "tpu"},
+      ),
+    )
+    for label, manager, user_metadata in cases:
+      with self.subTest(case=label), patch.dict(os.environ, {"OPEN_RL_ENABLE_FFT": "true"}), patch.object(api_server, "worker_manager", manager):
+        response = self.post("create_model", {"base_model": "m", "user_metadata": user_metadata})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("pods", response.json()["error"])
+    self.assertEqual(api_server.state.kv_store, {})
+    self.assertEqual(api_server.store.queues, {})
+
+
 class SaveSeqIdZeroTest(ApiServerTest):
   def test_the_first_saves_zero_seq_id_is_kept(self) -> None:
     # The client's counter is 0-based; 0 must not fall back to a timestamp id.
@@ -518,6 +578,26 @@ class ExclusiveMetadataTest(ApiServerTest):
     self.assertEqual(unknown.status_code, 400)
     self.assertIn("openrl.exclusiv: unknown setting", unknown.json()["error"])
 
+  def create_fft(self, **user_metadata: str) -> dict:
+    with patch.dict(os.environ, {"OPEN_RL_ENABLE_FFT": "true"}):
+      response = self.post(
+        "create_model",
+        {"base_model": "m", "user_metadata": {"openrl.fine_tuning_type": "full", "openrl.exclusive": "true", **user_metadata}},
+      )
+    self.assertEqual(response.status_code, 200, response.text)
+    return self.metadata(response.json()["request_id"])
+
+  def test_exclusive_full_fine_tuning_on_tpu_syncs_full_checkpoints(self) -> None:
+    meta = self.create_fft(**{"openrl.trainer_accel_prefs": "tpu", "openrl.sampler_accel_prefs": "tpu"})
+    self.assertEqual(meta["weight_sync_config"]["strategy"], "full")
+    self.assertEqual(meta["full_config"]["weight_sync_strategy"], "full")
+    self.assertFalse(meta["full_config"]["cpu_offload"])
+
+  def test_exclusive_full_fine_tuning_on_gpu_keeps_the_clients_strategy(self) -> None:
+    meta = self.create_fft()
+    self.assertEqual(meta["weight_sync_config"]["strategy"], "delta")
+    self.assertEqual(meta["full_config"]["weight_sync_strategy"], "delta")
+
 
 class TrainerBackendTest(ApiServerTest):
   """An Automodel model is LoRA only and shares a trainer with Automodel models
@@ -579,6 +659,21 @@ class TrainerBackendTest(ApiServerTest):
     self.assertRegex(self.active_set(first), r"^image-[0-9a-f]{10}-m-1$")
     self.assertEqual(self.active_set(second), self.active_set(first))
     self.assertNotEqual(self.active_set(other), self.active_set(first))
+
+  def test_tpu_jobs_share_apart_from_gpu_jobs_on_one_base_model(self) -> None:
+    def create(*tags: str) -> str:
+      session_id = self.post("create_session", {"tags": list(tags)}).json()["session_id"]
+      return self.post("create_model", {"base_model": "m", "session_id": session_id}).json()["request_id"]
+
+    both = "openrl.trainer_accel_prefs=tpu", "openrl.sampler_accel_prefs=tpu"
+    first, second, gpu = create(*both), create(*both), create()
+    self.assertEqual(self.active_set(first), "tpu-m-1")
+    self.assertEqual(self.active_set(second), "tpu-m-1")
+    self.assertEqual(self.active_set(gpu), "m-1")
+    # Only one role on TPU is its own runtime, so jobs share only workers on the same hardware.
+    self.assertEqual(self.active_set(create("openrl.trainer_accel_prefs=tpu")), "tpu-trainer-m-1")
+    self.assertEqual(self.active_set(create("openrl.sampler_accel_prefs=tpu")), "tpu-sampler-m-1")
+    self.assertRegex(self.active_set(create(*both, "openrl.trainer_backend=ghcr.io/org/trainer:1")), r"^tpu-image-[0-9a-f]{10}-m-1$")
 
   def test_a_local_worker_manager_refuses_a_trainer_image(self) -> None:
     with patch.object(api_server, "worker_manager", object.__new__(LocalWorkerManager)):

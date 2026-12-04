@@ -33,7 +33,8 @@ import (
 
 // WorkloadReconciler turns Workload requests into ResourceClaims
 // and pods; the decision lives in internal/placement. Seat booking is
-// CAS-arbitrated on the ClaimLedger, so reconciles run concurrently.
+// CAS-arbitrated on the ClaimLedger, so reconciles run concurrently. A TPU
+// workload gets a pod and no claim.
 type WorkloadReconciler struct {
 	client.Client
 	Recorder record.EventRecorder
@@ -46,6 +47,10 @@ type WorkloadReconciler struct {
 	// domain its capacities live under. Distinct from DeviceClass in principle,
 	// identical for NVIDIA's driver.
 	DeviceDriver string
+	// TPUMemory is the memory per TPU chip by the node's accelerator label.
+	// TPU workloads use no DRA: their pods request a node's chips from GKE's
+	// TPU device plugin.
+	TPUMemory map[string]int64
 	// RetryInterval is how often a worker that could not be placed is retried.
 	RetryInterval time.Duration
 	// PlacementTimeout is how long a worker may go unplaced before the request
@@ -119,6 +124,9 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	request := requestFrom(&worker)
+	if request.Type == string(openrlv1alpha1.AcceleratorTypeTPU) {
+		return r.placeTPU(ctx, &worker, request, fleet)
+	}
 	request.MaxSeats = r.MaxSeatsPerClaim
 	return r.place(ctx, &worker, request, fleet)
 }
@@ -622,7 +630,7 @@ var errClaimTerminating = errors.New("the worker's previous claim is still being
 
 // cutDedicatedClaim books the first seat, then creates an ordered set of DRA alternatives.
 func (r *WorkloadReconciler) cutDedicatedClaim(ctx context.Context, worker *openrlv1alpha1.Workload, request placement.Request, fleet *placement.Fleet) (*placement.Claim, *openrlv1alpha1.Seat, string, error) {
-	tiers := placement.Tiers(request, placement.Catalog(fleet, request.Role))
+	tiers := placement.Tiers(request, placement.Catalog(fleet, request))
 	if len(tiers) == 0 {
 		return nil, nil, "", nil
 	}
@@ -690,6 +698,11 @@ func tierSummary(tiers []placement.Tier) string {
 
 func (r *WorkloadReconciler) createPod(ctx context.Context, worker *openrlv1alpha1.Workload, podName, claimName string, prefs []placement.NodePreference) error {
 	pod, err := r.renderPod(worker, podName, claimName, prefs)
+	return r.submitPod(ctx, worker, podName, pod, err)
+}
+
+// submitPod creates a rendered pod, or records why it could not be rendered.
+func (r *WorkloadReconciler) submitPod(ctx context.Context, worker *openrlv1alpha1.Workload, podName string, pod *corev1.Pod, err error) error {
 	if err != nil {
 		// Record the failure, then still return the error: a nil return here
 		// would read as "pod created" and nothing would retry the render.
@@ -736,7 +749,7 @@ func (r *WorkloadReconciler) reportPod(ctx context.Context, worker *openrlv1alph
 		}
 	}
 	var uuids []string
-	if node != "" && len(worker.Status.GPUUUIDs) == 0 {
+	if node != "" && claimName != "" && len(worker.Status.GPUUUIDs) == 0 {
 		var err error
 		if uuids, err = r.gpuUUIDs(ctx, claimName); err != nil {
 			return err
@@ -756,7 +769,11 @@ func (r *WorkloadReconciler) reportPod(ctx context.Context, worker *openrlv1alph
 			status.MemoryPerDevice = gibQuantity(requestFrom(worker).PerDeviceBytes(claim.DeviceCount))
 		}
 		if phase == openrlv1alpha1.PhaseRunning {
-			setCondition(status, metav1.ConditionTrue, "Placed", "worker is running on "+claimName)
+			on := claimName
+			if on == "" {
+				on = "node " + node
+			}
+			setCondition(status, metav1.ConditionTrue, "Placed", "worker is running on "+on)
 		}
 	})
 }

@@ -1,0 +1,60 @@
+# syntax=docker/dockerfile:1
+
+# TPU sampler image. Same layout as src/server/Dockerfile.tpu, with the
+# `tpu-sampler` extra (vllm-torchtpu: vLLM for TPU on torch-tpu, CPU torch,
+# JAX and libtpu) instead of `tpu`. It serves LoRA and full fine-tuning; the
+# model stays torch Parameters, so a full checkpoint can be reloaded in place
+# each step.
+
+FROM ubuntu:22.04
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    DEBIAN_FRONTEND=noninteractive \
+    UV_FROZEN=1
+
+# git fetches the `cluster` extra's git dependency. Everything installs from
+# wheels, so no compiler. libgoogle-perftools4 is tcmalloc, preloaded below as
+# in the upstream vllm-torchtpu image: torch_tpu's host side runs many threads
+# and glibc malloc holds on to freed memory under that thread count.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    git \
+    libgoogle-perftools4 \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc.so.4
+
+# Install uv
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uv/bin/uv
+ENV PATH="/uv/bin:$PATH"
+
+# Install Python 3.12 via uv
+RUN uv python install 3.12
+
+WORKDIR /app
+
+# Copy dependency files
+COPY pyproject.toml .
+COPY uv.lock .
+
+# Same uv settings as src/server/Dockerfile.
+ENV UV_LINK_MODE=copy \
+    UV_COMPILE_BYTECODE=1 \
+    UV_NO_SYNC=1
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-install-project --extra tpu-sampler --extra cluster
+
+# Copy source code
+COPY . .
+
+# Install the project, so vLLM finds the delta-sync plugin's entry point.
+RUN uv sync --frozen --extra tpu-sampler --extra cluster
+
+# The venv is on PATH: a routed sampler's readiness probe runs
+# /app/.venv/bin/python.
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONPATH="/app/src:/app:$PYTHONPATH"
+
+CMD ["uv", "run", "python", "-u", "-m", "server.vllm_sampler"]

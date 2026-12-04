@@ -87,15 +87,13 @@ func claimNameFor(worker *openrlv1alpha1.Workload) string {
 func (r *WorkloadReconciler) buildClaim(claimName string, tiers []placement.Tier) *resourcev1.ResourceClaim {
 	subrequests := make([]resourcev1.DeviceSubRequest, len(tiers))
 	for i, tier := range tiers {
-		bounds := fmt.Sprintf(`device.capacity["%s"].memory.compareTo(quantity("%d")) >= 0 && device.capacity["%s"].memory.compareTo(quantity("%dGi")) <= 0`,
-			r.DeviceDriver, tier.FloorBytes, r.DeviceDriver, placement.CeilGiB(tier.CeilingBytes))
 		subrequests[i] = resourcev1.DeviceSubRequest{
 			Name:            tier.Name,
 			DeviceClassName: r.DeviceClass,
 			AllocationMode:  resourcev1.DeviceAllocationModeExactCount,
 			Count:           int64(tier.Count),
 			Selectors: []resourcev1.DeviceSelector{{
-				CEL: &resourcev1.CELDeviceSelector{Expression: bounds},
+				CEL: &resourcev1.CELDeviceSelector{Expression: tierBounds(r.DeviceDriver, tier)},
 			}},
 		}
 	}
@@ -117,6 +115,13 @@ func (r *WorkloadReconciler) buildClaim(claimName string, tiers []placement.Tier
 			},
 		},
 	}
+}
+
+// tierBounds is the CEL admitting the devices a tier was priced on: memory
+// capacity between the tier's floor and ceiling.
+func tierBounds(driver string, tier placement.Tier) string {
+	return fmt.Sprintf(`device.capacity["%s"].memory.compareTo(quantity("%d")) >= 0 && device.capacity["%s"].memory.compareTo(quantity("%dGi")) <= 0`,
+		driver, tier.FloorBytes, driver, placement.CeilGiB(tier.CeilingBytes))
 }
 
 // workerContainerName is the container in the template that consumes the
@@ -183,6 +188,19 @@ func validateTemplate(worker *openrlv1alpha1.Workload) error {
 // placement decided. The template was already validated at the top of
 // place(), the only path here.
 func (r *WorkloadReconciler) renderPod(worker *openrlv1alpha1.Workload, podName, claimName string, prefs []placement.NodePreference) (*corev1.Pod, error) {
+	pod, err := r.basePod(worker, podName, prefs)
+	if err != nil {
+		return nil, err
+	}
+	attachClaim(pod, worker, claimName)
+	attachTimeSliceGroup(pod, worker, claimName)
+	pod.Labels[LabelClaim] = claimName
+	return pod, nil
+}
+
+// basePod is the worker pod before it is given an accelerator: the inline
+// template, the identity labels, the node affinity and the owner reference.
+func (r *WorkloadReconciler) basePod(worker *openrlv1alpha1.Workload, podName string, prefs []placement.NodePreference) (*corev1.Pod, error) {
 	template := worker.Spec.Template.DeepCopy()
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -193,14 +211,10 @@ func (r *WorkloadReconciler) renderPod(worker *openrlv1alpha1.Workload, podName,
 		},
 		Spec: template.Spec,
 	}
-	attachClaim(pod, worker, claimName)
-	attachTimeSliceGroup(pod, worker, claimName)
-
 	if pod.Labels == nil {
 		pod.Labels = map[string]string{}
 	}
 	pod.Labels["app"] = "open-rl-" + string(worker.Spec.Role) + "-worker"
-	pod.Labels[LabelClaim] = claimName
 	// Label values cap at 63 characters and forbid dots; names do neither.
 	// Labels carry sanitized identities, env vars carry the full ones.
 	pod.Labels[LabelWorker] = sanitizeLabel(worker.Name)
