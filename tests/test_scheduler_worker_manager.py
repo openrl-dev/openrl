@@ -565,6 +565,55 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
         served = {w["metadata"]["labels"]["app.kubernetes.io/instance"] for w in api.created if w["spec"]["role"] == "sampler"}
         self.assertEqual(served, {TrainingModelMetadata(base_model=b).pool("job") for b in (first, second)})
 
+  def test_dedicated_rl_gangs_trainer_and_samplers_while_shared_lora_and_sft_stay_single_pod(self) -> None:
+    base = {"base_model": "Qwen/Qwen2.5-0.5B", "fine_tuning_type": "lora"}
+    cases = (
+      ("job-rl", {**base, "exclusive": True, "recipe": "rl", "sampler_replicas": 2}, 3),
+      ("job-shared-lora", {**base, "exclusive": False, "recipe": "rl", "sampler_replicas": 2}, None),
+      ("job-sft", {**base, "exclusive": True, "recipe": "sft"}, None),
+    )
+    with patch.dict(os.environ, {"OPEN_RL_KUEUE_QUEUE": "gang-lq", "SAMPLING_BACKEND": ""}):
+      for model_id, meta, want_group_size in cases:
+        with self.subTest(model_id=model_id):
+          api = FakeCustomObjectsApi()
+          manager = SchedulerWorkerManager(custom_api=api, apps_api=FakeApi(), networking_api=FakeApi())
+          with patch("server.worker_manager.get_state_store", return_value=self.store_with(model_id, meta)):
+            manager.ensure(model_id, "trainer")
+            if meta["recipe"] == "rl":
+              manager.ensure(model_id, "sampler")
+          specs = [w["spec"] for w in api.created]
+          self.assertTrue(all(s["queueName"] == "gang-lq" for s in specs))
+          if want_group_size is None:
+            self.assertTrue(all("podGroup" not in s for s in specs))
+          else:
+            # PodGroup size must match the exact number of Workloads created for the gang.
+            self.assertEqual(len(specs), want_group_size)
+            self.assertEqual({(s["podGroup"], s["podGroupSize"]) for s in specs}, {(f"gang-{model_id}", want_group_size)})
+
+  def test_shared_fft_stays_off_kueue_queue(self) -> None:
+    s = self.store_with("job-fft", {"base_model": "Qwen/Qwen2.5-0.5B", "fine_tuning_type": "full", "exclusive": False, "recipe": "rl"})
+    with patch.dict(os.environ, {"OPEN_RL_KUEUE_QUEUE": "gang-lq"}), patch("server.worker_manager.get_state_store", return_value=s):
+      self.manager.ensure("job-fft", "trainer")
+    (fft,) = self.api.created
+    self.assertNotIn("queueName", fft["spec"])
+    self.assertNotIn("podGroup", fft["spec"])
+
+  def test_completed_rl_model_sampler_omits_pod_group(self) -> None:
+    meta = {
+      "base_model": "Qwen/Qwen2.5-0.5B",
+      "fine_tuning_type": "lora",
+      "exclusive": True,
+      "recipe": "rl",
+      "status": "completed",
+    }
+    s = self.store_with("job-rl-done", meta)
+    with patch.dict(os.environ, {"OPEN_RL_KUEUE_QUEUE": "gang-lq"}), patch("server.worker_manager.get_state_store", return_value=s):
+      self.manager.ensure("job-rl-done", "sampler")
+    (sampler,) = self.api.created
+    self.assertEqual(sampler["spec"]["queueName"], "gang-lq")
+    self.assertNotIn("podGroup", sampler["spec"])
+    self.assertNotIn("podGroupSize", sampler["spec"])
+
 
 class MixedSamplingSessionTest(unittest.IsolatedAsyncioTestCase):
   async def test_lora_and_fft_sessions_launch_their_own_sampler_types(self) -> None:

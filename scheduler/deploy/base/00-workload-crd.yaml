@@ -132,6 +132,32 @@ spec:
                   worker is resident at a time whatever the owners. A worker naming no
                   owner is an owner of one.
                 type: string
+              podGroup:
+                description: |-
+                  PodGroup groups multiple exclusive Workloads (e.g. trainer + sampler)
+                  into one gang-scheduled unit (kueue.x-k8s.io/pod-group-name).
+                type: string
+              podGroupSize:
+                description: |-
+                  PodGroupSize is the total pod count for PodGroup
+                  (kueue.x-k8s.io/pod-group-total-count). Required when PodGroup is set.
+                format: int32
+                minimum: 2
+                type: integer
+              priorityClassName:
+                description: |-
+                  PriorityClassName sets pod.Spec.PriorityClassName for queueing and
+                  preemption ordering.
+                type: string
+              queueName:
+                description: |-
+                  QueueName routes this exclusive workload's pod through a cluster queue
+                  (e.g. a Kueue LocalQueue via kueue.x-k8s.io/queue-name) onto nodes
+                  explicitly labeled openrl.io/kueue=true. Exclusive workloads use DRA
+                  ResourceClaimTemplates, which Kueue DRA accounts natively. Leave unset
+                  for non-queued workloads (including shared FFT), which exclude
+                  openrl.io/kueue=true nodes.
+                type: string
               role:
                 description: |-
                   Role selects which node pools may host this worker, via the
@@ -8690,6 +8716,17 @@ spec:
                 self.ownerID == oldSelf.ownerID) && has(self.trainingKind) == has(oldSelf.trainingKind)
                 && (!has(self.trainingKind) || self.trainingKind == oldSelf.trainingKind)
                 && self.exclusive == oldSelf.exclusive && self.accelerator == oldSelf.accelerator
+                && has(self.queueName) == has(oldSelf.queueName) && (!has(self.queueName)
+                || self.queueName == oldSelf.queueName) && has(self.podGroup) == has(oldSelf.podGroup)
+                && (!has(self.podGroup) || self.podGroup == oldSelf.podGroup) && has(self.podGroupSize)
+                == has(oldSelf.podGroupSize) && (!has(self.podGroupSize) || self.podGroupSize
+                == oldSelf.podGroupSize) && has(self.priorityClassName) == has(oldSelf.priorityClassName)
+                && (!has(self.priorityClassName) || self.priorityClassName == oldSelf.priorityClassName)
+            - message: 'queueName and podGroup require exclusive: true'
+              rule: (!has(self.queueName) && !has(self.podGroup)) || self.exclusive
+            - message: podGroup requires podGroupSize >= 2
+              rule: '!has(self.podGroup) || (has(self.podGroupSize) && self.podGroupSize
+                >= 2)'
           status:
             description: WorkloadStatus is what the controller decided and what came
               of it.

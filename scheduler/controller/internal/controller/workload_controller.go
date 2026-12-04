@@ -84,6 +84,7 @@ func (r *WorkloadReconciler) fleetReader() client.Reader {
 // +kubebuilder:rbac:groups=openrl.io,resources=workloads/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=openrl.io,resources=claimledgers,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups=resource.k8s.io,resources=resourceclaims,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups=resource.k8s.io,resources=resourceclaimtemplates,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=resource.k8s.io,resources=resourceslices,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=core,resources=nodes,verbs=get;list;watch
@@ -120,7 +121,131 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	request := requestFrom(&worker)
 	request.MaxSeats = r.MaxSeatsPerClaim
-	return r.place(ctx, &worker, request, fleet)
+	eligibleFleet := fleetForWorkload(fleet, worker.Spec.QueueName != "")
+	if !request.Shareable {
+		return r.placeExclusive(ctx, &worker, request, eligibleFleet)
+	}
+	return r.place(ctx, &worker, request, eligibleFleet)
+}
+
+func validateExclusiveQueue(worker *openrlv1alpha1.Workload) error {
+	if worker.Spec.PodGroup != "" {
+		if worker.Spec.QueueName == "" {
+			return fmt.Errorf("spec.podGroup requires spec.queueName")
+		}
+		if worker.Spec.PodGroupSize < 2 {
+			return fmt.Errorf("spec.podGroup requires spec.podGroupSize >= 2")
+		}
+	}
+	return nil
+}
+
+// placeExclusive places a non-shareable workload (exclusive or MultiGPU) via a
+// GA DRA ResourceClaimTemplate and a plain Pod (with optional queue / PodGroup
+// metadata). Core Kubernetes creates and garbage-collects the Pod-owned
+// ResourceClaim, and Kueue DRA accounts templates natively.
+func (r *WorkloadReconciler) placeExclusive(ctx context.Context, worker *openrlv1alpha1.Workload, request placement.Request, fleet *placement.Fleet) (ctrl.Result, error) {
+	if request.Memory <= 0 {
+		return ctrl.Result{}, r.fail(ctx, worker, "InvalidSpec", "spec.accelerator.memory must be a positive quantity")
+	}
+	if err := validateTemplate(worker); err != nil {
+		return ctrl.Result{}, r.fail(ctx, worker, "InvalidTemplate", err.Error())
+	}
+	if err := validateExclusiveQueue(worker); err != nil {
+		return ctrl.Result{}, r.fail(ctx, worker, "InvalidSpec", err.Error())
+	}
+
+	podName := workerPodName(worker)
+	pod, done, err := r.resolveWorkerPod(ctx, worker, podName)
+	if done != nil {
+		return *done, err
+	}
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	templateName := claimNameFor(worker)
+	if pod == nil {
+		var existing resourcev1.ResourceClaimTemplate
+		err := r.fleetReader().Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: templateName}, &existing)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, fmt.Errorf("read claim template %s: %w", templateName, err)
+		}
+		if err == nil && existing.DeletionTimestamp != nil {
+			reason := fmt.Sprintf("WaitingForPredecessorClaim: claim template %s is still terminating", templateName)
+			return ctrl.Result{RequeueAfter: r.RetryInterval}, r.patchStatus(ctx, worker, func(status *openrlv1alpha1.WorkloadStatus) {
+				status.Phase, status.Reason = openrlv1alpha1.PhasePending, reason
+				setCondition(status, metav1.ConditionFalse, "WaitingForPredecessorClaim", reason)
+			})
+		}
+		if apierrors.IsNotFound(err) {
+			tiers := placement.Tiers(request, placement.Catalog(fleet, request.Role))
+			if len(tiers) == 0 {
+				reason := placement.Explain(request, fleet, "")
+				if r.expired(worker) {
+					return ctrl.Result{}, r.fail(ctx, worker, "Unsatisfiable", reason)
+				}
+				return ctrl.Result{RequeueAfter: r.RetryInterval}, r.markPending(ctx, worker, reason)
+			}
+			tmpl, err := r.buildClaimTemplate(worker, templateName, tiers)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if err := r.Create(ctx, tmpl); err != nil && !apierrors.IsAlreadyExists(err) {
+				return ctrl.Result{}, fmt.Errorf("create claim template %s: %w", templateName, err)
+			}
+		}
+		if err := r.createPod(ctx, worker, podName, templateName, true, placement.PreferTightFit(fleet, request)); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, r.patchStatus(ctx, worker, func(status *openrlv1alpha1.WorkloadStatus) {
+			status.Phase = openrlv1alpha1.PhasePlacing
+			status.ClaimName, status.NodeName, status.GPUUUIDs = "", "", nil
+			status.PodName = podName
+			status.Reason = "PodCreated"
+			if worker.Spec.QueueName != "" {
+				setCondition(status, metav1.ConditionFalse, "SchedulingGated", "SchedulingGated: waiting for admission on "+worker.Spec.QueueName)
+			}
+		})
+	}
+
+	if len(pod.Spec.SchedulingGates) > 0 {
+		reason := "SchedulingGated"
+		if worker.Spec.QueueName != "" {
+			reason = "SchedulingGated: waiting for admission on " + worker.Spec.QueueName
+		}
+		return ctrl.Result{}, r.patchStatus(ctx, worker, func(status *openrlv1alpha1.WorkloadStatus) {
+			status.Phase = openrlv1alpha1.PhasePending
+			status.PodName = podName
+			status.Reason = reason
+			setCondition(status, metav1.ConditionFalse, "SchedulingGated", reason)
+		})
+	}
+
+	claimName := generatedClaimName(pod)
+	if detail := unschedulableMessage(pod); detail != "" {
+		reason := placement.Explain(request, fleet, detail)
+		wasGated := isSchedulingGated(worker)
+		if !wasGated && r.expired(worker) {
+			return ctrl.Result{}, r.fail(ctx, worker, "Unschedulable", reason)
+		}
+		return ctrl.Result{RequeueAfter: r.RetryInterval}, r.patchStatus(ctx, worker, func(status *openrlv1alpha1.WorkloadStatus) {
+			status.Phase = openrlv1alpha1.PhasePending
+			status.ClaimName, status.PodName, status.Reason = claimName, podName, reason
+			setCondition(status, metav1.ConditionFalse, "Unschedulable", reason)
+		})
+	}
+
+	return ctrl.Result{}, r.reportPod(ctx, worker, fleet, pod, claimName, podName)
+}
+
+func generatedClaimName(pod *corev1.Pod) string {
+	for _, st := range pod.Status.ResourceClaimStatuses {
+		if st.Name == podClaimName && st.ResourceClaimName != nil && *st.ResourceClaimName != "" {
+			return *st.ResourceClaimName
+		}
+	}
+	return ""
 }
 
 type placementScope struct {
@@ -176,6 +301,9 @@ func (r *WorkloadReconciler) validatePlacement(ctx context.Context, scope *place
 	}
 	if err := validateTemplate(scope.worker); err != nil {
 		return placementPhaseResult{done: true}, r.fail(ctx, scope.worker, "InvalidTemplate", err.Error())
+	}
+	if scope.worker.Spec.QueueName != "" || scope.worker.Spec.PodGroup != "" {
+		return placementPhaseResult{done: true}, r.fail(ctx, scope.worker, "InvalidSpec", "queueName and podGroup require exclusive: true")
 	}
 	return placementPhaseResult{}, nil
 }
@@ -335,7 +463,7 @@ func (r *WorkloadReconciler) reconcilePlacementPod(ctx context.Context, scope *p
 	}
 
 	if scope.pod == nil {
-		if err := r.createPod(ctx, worker, scope.podName, scope.claimName, placement.PreferTightFit(scope.fleet, scope.request)); err != nil {
+		if err := r.createPod(ctx, worker, scope.podName, scope.claimName, false, placement.PreferTightFit(scope.fleet, scope.request)); err != nil {
 			return placementPhaseResult{}, err
 		}
 		return placementPhaseResult{done: true}, r.patchStatus(ctx, worker, func(status *openrlv1alpha1.WorkloadStatus) {
@@ -519,18 +647,27 @@ func (r *WorkloadReconciler) teardown(ctx context.Context, worker *openrlv1alpha
 		// Still terminating: the seat stays booked until it is gone.
 		return ctrl.Result{RequeueAfter: r.RetryInterval}, nil
 	}
-	// The pod is gone. Release every seat under this name, not just the one
-	// in status, because a seat the status never recorded has no other way out.
-	seated, err := r.seatedClaims(ctx, worker.Name)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if worker.Status.ClaimName != "" {
-		seated = append(seated, worker.Status.ClaimName)
-	}
-	for _, claimName := range seated {
-		if err := r.releaseSeatAndReclaim(ctx, claimName, worker.Name); err != nil {
+	if !requestFrom(worker).Shareable {
+		tmpl := &resourcev1.ResourceClaimTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: claimNameFor(worker), Namespace: r.Namespace},
+		}
+		if err := r.Delete(ctx, tmpl); err != nil && !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, err
+		}
+	} else {
+		// Release every ClaimLedger seat under this worker name, not just
+		// status.ClaimName: an earlier move may have left a seat behind.
+		seated, err := r.seatedClaims(ctx, worker.Name)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if worker.Status.ClaimName != "" {
+			seated = append(seated, worker.Status.ClaimName)
+		}
+		for _, claimName := range seated {
+			if err := r.releaseSeatAndReclaim(ctx, claimName, worker.Name); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 	}
 	if err := r.patchStatus(ctx, worker, func(status *openrlv1alpha1.WorkloadStatus) {
@@ -688,8 +825,8 @@ func tierSummary(tiers []placement.Tier) string {
 	return strings.Join(names, "|")
 }
 
-func (r *WorkloadReconciler) createPod(ctx context.Context, worker *openrlv1alpha1.Workload, podName, claimName string, prefs []placement.NodePreference) error {
-	pod, err := r.renderPod(worker, podName, claimName, prefs)
+func (r *WorkloadReconciler) createPod(ctx context.Context, worker *openrlv1alpha1.Workload, podName, claimName string, useTemplate bool, prefs []placement.NodePreference) error {
+	pod, err := r.renderPod(worker, podName, claimName, useTemplate, prefs)
 	if err != nil {
 		// Record the failure, then still return the error: a nil return here
 		// would read as "pod created" and nothing would retry the render.
@@ -736,7 +873,7 @@ func (r *WorkloadReconciler) reportPod(ctx context.Context, worker *openrlv1alph
 		}
 	}
 	var uuids []string
-	if node != "" && len(worker.Status.GPUUUIDs) == 0 {
+	if node != "" && claimName != "" && len(worker.Status.GPUUUIDs) == 0 {
 		var err error
 		if uuids, err = r.gpuUUIDs(ctx, claimName); err != nil {
 			return err
@@ -757,6 +894,8 @@ func (r *WorkloadReconciler) reportPod(ctx context.Context, worker *openrlv1alph
 		}
 		if phase == openrlv1alpha1.PhaseRunning {
 			setCondition(status, metav1.ConditionTrue, "Placed", "worker is running on "+claimName)
+		} else if phase == openrlv1alpha1.PhasePlacing && isSchedulingGated(worker) {
+			setCondition(status, metav1.ConditionFalse, "Placing", "scheduling gates cleared")
 		}
 	})
 }
@@ -787,7 +926,7 @@ func (r *WorkloadReconciler) patchStatus(ctx context.Context, worker *openrlv1al
 // changes. Teardown releases it explicitly, since nothing else changes there.
 func trackPlacement(before, after *openrlv1alpha1.WorkloadStatus, now metav1.Time) {
 	held := before.NodeName != "" && before.PlacedAt != nil && before.ReleasedAt == nil
-	if held && (after.NodeName == "" || after.ClaimName != before.ClaimName) {
+	if held && (after.NodeName == "" || (before.ClaimName != "" && after.ClaimName != before.ClaimName)) {
 		after.NodeName, after.GPUUUIDs, after.ReleasedAt = "", nil, &now
 		return
 	}
@@ -831,11 +970,21 @@ func (r *WorkloadReconciler) expired(worker *openrlv1alpha1.Workload) bool {
 	return time.Since(since) > r.PlacementTimeout
 }
 
+func isSchedulingGated(worker *openrlv1alpha1.Workload) bool {
+	c := apimeta.FindStatusCondition(worker.Status.Conditions, openrlv1alpha1.ConditionPlaced)
+	return c != nil && c.Status == metav1.ConditionFalse && c.Reason == "SchedulingGated"
+}
+
 func setCondition(status *openrlv1alpha1.WorkloadStatus, state metav1.ConditionStatus, reason, message string) {
 	// Kubernetes rejects condition messages over 32KiB; SetStatusCondition
 	// does not truncate.
 	if len(message) > 32768 {
 		message = message[:32768]
+	}
+	// Reset LastTransitionTime when leaving SchedulingGated so time spent
+	// queued in an external scheduler does not eat into PlacementTimeout.
+	if existing := apimeta.FindStatusCondition(status.Conditions, openrlv1alpha1.ConditionPlaced); existing != nil && existing.Reason == "SchedulingGated" && reason != "SchedulingGated" {
+		apimeta.RemoveStatusCondition(&status.Conditions, openrlv1alpha1.ConditionPlaced)
 	}
 	apimeta.SetStatusCondition(&status.Conditions, metav1.Condition{
 		Type:    openrlv1alpha1.ConditionPlaced,
@@ -905,6 +1054,7 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&openrlv1alpha1.Workload{}).
 		Owns(&corev1.Pod{}).
+		Owns(&resourcev1.ResourceClaimTemplate{}).
 		Watches(&resourcev1.ResourceClaim{}, wakeAll, builder.WithPredicates(managedClaims())).
 		Watches(&openrlv1alpha1.ClaimLedger{}, wakeAll, builder.WithPredicates(managedClaims(), seatFreed())).
 		Watches(&corev1.Node{}, wakeAll, builder.WithPredicates(nodeCapacityChanged)).

@@ -24,6 +24,7 @@ label and the time-slicer call job_id.
 
 import dataclasses
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -345,6 +346,40 @@ def accelerator_spec(worker: Worker) -> dict[str, Any]:
   return {"mode": "SingleGPU", "memory": worker.footprint.accelerator}
 
 
+def pod_group_name(owner: str) -> str:
+  name = f"gang-{owner}"
+  if len(name) <= 63:
+    return name
+  digest = hashlib.sha256(name.encode()).hexdigest()[:8]
+  return f"{name[: 63 - 9].rstrip('-')}-{digest}"
+
+
+def kueue_spec(worker: Worker) -> dict[str, Any]:
+  """Optional cluster-queue and PodGroup fields for exclusive Workloads.
+
+  Shared 1-GPU FFT workloads (exclusive=False) stay off the queue and land on
+  the separate non-Kueue node pool (the scheduler excludes openrl.io/kueue=true
+  nodes for non-queued workloads). Shared LoRA runtimes receive queueName for
+  quota accounting without a PodGroup so mixed SFT/RL adapters never deadlock.
+  """
+  queue = os.getenv("OPEN_RL_KUEUE_QUEUE", "").strip()
+  if not worker.exclusive or not queue:
+    return {}
+  extra: dict[str, Any] = {"queueName": queue}
+  if priority := os.getenv("OPEN_RL_PRIORITY_CLASS", "").strip():
+    extra["priorityClassName"] = priority
+  # Dedicated active RL jobs launch trainer + vLLM sampler(s) together at
+  # create_model time, so they form one gang. Completed models sampled later
+  # (after delete_model released the trainer), shared LoRA runtimes, SFT jobs,
+  # and non-vLLM sampler backends stay single-pod so a pod never waits on a
+  # missing gang member.
+  vllm_sampler = (os.getenv("SAMPLING_BACKEND") or "vllm").strip().lower() == "vllm"
+  if vllm_sampler and worker.meta.recipe == "rl" and worker.meta.status == "active" and not worker.meta.shares_runtime():
+    extra["podGroup"] = pod_group_name(worker.owner)
+    extra["podGroupSize"] = 1 + worker.meta.sampler_replicas
+  return extra
+
+
 def workload_body(worker: Worker) -> dict[str, Any]:
   # A pool label marks a Workload whose pool has a dispatcher, which release_owner deletes with it.
   labels = {"app.kubernetes.io/managed-by": "open-rl-api-server", **(pool_labels("sampler", worker.pool) if worker.routed else {})}
@@ -360,6 +395,7 @@ def workload_body(worker: Worker) -> dict[str, Any]:
       "ownerID": worker.owner,
       "accelerator": accelerator_spec(worker),
       "workerContainerName": "worker",
+      **kueue_spec(worker),
       "template": pod_template(worker),
     },
   }

@@ -177,6 +177,24 @@ class ApiServerInlineWorkerLaunchTest(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(self.worker_manager.launched_sampler_model_ids, [model_id])
     self.assertEqual(len(self.store.forwarded_requests), 1)
 
+  async def test_queued_rl_job_releases_trainer_if_sampler_launch_fails(self) -> None:
+    orig_ensure = self.worker_manager.ensure
+
+    def fail_sampler(model_id: str, role: str) -> None:
+      orig_ensure(model_id, role)
+      if role == "sampler":
+        raise RuntimeError("apiserver unavailable")
+
+    self.worker_manager.ensure = fail_sampler
+    env = {"OPEN_RL_ENABLE_FFT": "true", "SAMPLING_BACKEND": "vllm", "OPEN_RL_KUEUE_QUEUE": "gang-lq"}
+    with patch.dict("os.environ", env):
+      result = await self.post("create_model", {"base_model": "base-model", "session_id": self.session_id, "user_metadata": {"openrl.recipe": "rl"}})
+
+    model_id = result["request_id"]
+    self.assertEqual(self.worker_manager.shutdown_model_ids, [model_id])
+    self.assertEqual(self.store.forwarded_requests, [])
+    self.assertEqual(self.store.futures[model_id]["type"], "RequestFailedResponse")
+
   async def test_without_the_rl_recipe_the_sampler_waits_for_its_first_use(self) -> None:
     for user_metadata in ({}, {"openrl.recipe": "sft"}):
       with patch.dict("os.environ", {"OPEN_RL_ENABLE_FFT": "true", "SAMPLING_BACKEND": "vllm"}):

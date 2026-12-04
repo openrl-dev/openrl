@@ -690,15 +690,26 @@ async def launch_worker_and_enqueue(command: Command, start_sampler: bool = Fals
     await store.set_result(request_id, {"type": "RequestFailedResponse", "error_message": str(exc)})
     return request_id
   if start_sampler:
-    await ensure_sampler_launched(command.model_id)
+    try:
+      await ensure_sampler_launched(command.model_id, raise_on_error=bool(os.getenv("OPEN_RL_KUEUE_QUEUE", "").strip()))
+    except Exception as exc:
+      traceback.print_exc()
+      try:
+        await asyncio.to_thread(worker_manager.release, command.model_id)
+      except Exception:
+        traceback.print_exc()
+      await store.set_result(request_id, {"type": "RequestFailedResponse", "error_message": str(exc)})
+      return request_id
   return await enqueue(command)
 
 
-async def ensure_sampler_launched(model_id: str) -> None:
+async def ensure_sampler_launched(model_id: str, *, raise_on_error: bool = False) -> None:
   if worker_manager is not None and get_sampler_backend() == "vllm":
     try:
       await asyncio.to_thread(worker_manager.ensure, model_id, "sampler")
     except Exception:
+      if raise_on_error:
+        raise
       traceback.print_exc()
 
 
