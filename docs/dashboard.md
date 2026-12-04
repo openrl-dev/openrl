@@ -11,16 +11,16 @@ describe their fields).
 make server
 ```
 
-Then open `http://127.0.0.1:9003/dashboard`.
+Then open `http://127.0.0.1:23500/dashboard`.
 
 On Kubernetes, the API server already serves `/dashboard`, so no separate
 deployment is needed:
 
 ```sh
-kubectl -n openrl-system port-forward svc/open-rl-api-server-service 8080:8000
+kubectl -n openrl-system port-forward svc/open-rl-api-server-service 23500:23500
 ```
 
-Then open `http://127.0.0.1:8080/dashboard`.
+Then open `http://127.0.0.1:23500/dashboard`.
 
 Logs need `OPEN_RL_LOG_STORE`, nodes and pods need Kubernetes, and GPU duty
 charts need `OPEN_RL_PROMETHEUS_URL`. A source that cannot be read shows as an

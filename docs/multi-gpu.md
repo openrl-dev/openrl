@@ -72,11 +72,13 @@ from 0.54 to 0.78 in 35 steps.
    kubectl -n openrl-system set env deployment/open-rl-api-server \
      VLLM_MAX_MODEL_LEN=262144 OPEN_RL_TRAIN_TOKEN_BUDGET=262144
    ```
-3. Run the recipe with the 8-GPU tags:
+3. With the API server port-forwarded
+   (`kubectl -n openrl-system port-forward svc/open-rl-api-server-service 23500:23500`),
+   run the recipe with the 8-GPU tags:
    ```bash
    export TINKER_API_KEY=tml-dummy-key
    export TINKER_TAGS=openrl.trainer_backend=automodel,openrl.trainer_device_count=4,openrl.trainer_cp=4,openrl.sampler_replicas=4,openrl.recipe=rl
-   uv --project examples run harvey-train base_url=http://127.0.0.1:9003 log_path=artifacts/harvey-labs/my-run
+   uv --project examples run harvey-train base_url=http://127.0.0.1:23500 log_path=artifacts/harvey-labs/my-run
    ```
 
 For the full in-cluster deployment (driver Job, Agent Sandbox warm pool, and
@@ -89,7 +91,7 @@ judge), see [Harvey LAB RL on GKE](setup/harvey-lab-on-gke.md).
 kubectl -n openrl-system get workloads,resourceclaims,pods -o wide
 
 # Client view (no kubectl needed; <model_id> is printed after create_model)
-curl -s http://127.0.0.1:9003/api/v1/openrl/models/<model_id> | jq .summary
+curl -s http://127.0.0.1:23500/api/v1/openrl/models/<model_id> | jq .summary
 ```
 
 For per-GPU assignments and DCGM utilization, use the
