@@ -68,7 +68,7 @@ rules:
   resources: ["claimledgers"]
   verbs: ["get", "list", "watch", "create", "update", "delete"]
 - apiGroups: ["resource.k8s.io"]
-  resources: ["resourceclaims"]
+  resources: ["resourceclaims", "resourceclaimtemplates"]
   verbs: ["get", "list", "watch", "create", "delete"]
 - apiGroups: [""]
   resources: ["pods"]

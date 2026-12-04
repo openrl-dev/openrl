@@ -37,6 +37,10 @@ const (
 	NodeLabelEnabled = "openrl.io/enabled"
 	NodeLabelTrainer = "openrl.io/trainer"
 	NodeLabelSampler = "openrl.io/sampler"
+	// NodeLabelKueue marks a dedicated Kueue-managed node pool (paired with a
+	// Kueue ResourceFlavor). Non-queued workloads (such as shared 1-GPU FFT)
+	// exclude these nodes so unmanaged pods never steal GPUs behind Kueue.
+	NodeLabelKueue = "openrl.io/kueue"
 )
 
 var nodeRoleLabel = map[openrlv1alpha1.WorkerRole]string{
@@ -165,6 +169,7 @@ func (r *WorkloadReconciler) poolsFrom(ctx context.Context, slices []resourcev1.
 				pool.Roles[string(role)] = true
 			}
 		}
+		pool.KueueManaged = node.Labels[NodeLabelKueue] == "true"
 		pool.HostMemoryBytes = node.Status.Allocatable.Memory().Value()
 		if pool.HostMemoryBytes == 0 {
 			logger.Info("node reports no allocatable memory; parked-worker capacity cannot be checked here",
@@ -173,6 +178,22 @@ func (r *WorkloadReconciler) poolsFrom(ctx context.Context, slices []resourcev1.
 		pools[node.Name] = pool
 	}
 	return pools
+}
+
+// fleetForWorkload partitions the fleet strictly on openrl.io/kueue=true:
+// queued workloads plan only against Kueue-labeled nodes, and non-queued
+// workloads (including shared 1-GPU FFT) plan only against nodes without that
+// label. Keeping all live claims visible lets repair/reporting handle an
+// existing worker on a newly-relabeled node; placement only selects claims
+// whose node is in filtered.Nodes.
+func fleetForWorkload(fleet *placement.Fleet, queued bool) *placement.Fleet {
+	filtered := &placement.Fleet{Nodes: map[string]*placement.Node{}, Claims: fleet.Claims}
+	for name, n := range fleet.Nodes {
+		if n.KueueManaged == queued {
+			filtered.Nodes[name] = n
+		}
+	}
+	return filtered
 }
 
 // foreignHostBytes sums, per node, the memory requests of pods this
