@@ -174,7 +174,8 @@ and SDK errors. See `/docs` for their fields.
 
 | Env var | Default | What it does |
 | --- | --- | --- |
-| `OPEN_RL_LOG_STORE` | unset | Where it reads logs. Unset turns log reads off. `cloud-logging` reads Cloud Logging in the project of the server's Google credentials. `cloud-logging:<resource>` reads that Cloud Logging resource instead, such as `projects/<project>/locations/global/buckets/<bucket>/views/<view>`. |
+| `OPEN_RL_LOG_STORE` | unset | Where it reads logs. Unset turns log reads off. `cloud-logging` reads Cloud Logging in the project of the server's Google credentials. `cloud-logging:<resource>` reads that Cloud Logging resource instead, such as `projects/<project>/locations/global/buckets/<bucket>/views/<view>`. `loki:<url>` reads the Loki that serves its HTTP API at `<url>`, such as `loki:http://loki-gateway.monitoring`; see [Logs in Loki](#logs-in-loki). |
+| `OPEN_RL_LOKI_TENANT` | unset | The tenant the API server reads Loki as, sent as the `X-Scope-OrgID` header. Set it when Loki runs with `auth_enabled: true`. |
 | `OPEN_RL_PROMETHEUS_URL` | unset | A Prometheus-compatible query endpoint with the DCGM exporter's metrics, such as an in-cluster Managed Service for Prometheus frontend at `http://gmp-frontend:9090`. Unset turns metric reads off. |
 
 To read a run's client logs with `pod=client`, set the session tag
@@ -207,3 +208,20 @@ is Cloud Monitoring's own Prometheus API.
 
 `<number>` is the project number. If you read logs through a log bucket view,
 also grant `roles/logging.viewAccessor` on that view.
+
+### Logs in Loki
+
+With `OPEN_RL_LOG_STORE=loki:<url>`, the inspection API reads a run's worker
+logs by the `namespace` and `pod` labels, and its client's logs by the
+`openrl_client` label. The Kubernetes configurations of Grafana Alloy and
+Promtail set `namespace` and `pod`. Their `cri` stage sets `stream`, which gives
+a line its severity the way GKE does: a stdout line is `INFO`, and a stderr line
+takes the level it prints, or `ERROR`. Lines without `stream` have severity
+`UNKNOWN`.
+
+A client pod's `openrl_client` label reaches Loki only if the shipper copies it,
+for example with a relabel rule from `__meta_kubernetes_pod_label_openrl_client`
+to `openrl_client`. A search (`q`) matches anywhere in a line, in any case.
+
+The logs endpoint returns `OPEN_RL_LOG_STORE` in its responses, so keep
+credentials out of the URL.

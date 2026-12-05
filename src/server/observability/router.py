@@ -10,9 +10,9 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 
 from server.model_metadata import decode_model_metadata
-from server.observability import cloud_logging, facts, fleet, metrics
+from server.observability import cloud_logging, facts, fleet, loki, metrics
 from server.observability.kubernetes import namespace
-from server.observability.log_selector import ClientLines, WorkerPods
+from server.observability.log_selector import ClientLines, InvalidCursor, WorkerPods
 from server.observability.steps import steps
 from server.store import get_state_store
 from server.telemetry import key
@@ -24,7 +24,7 @@ BOUNDS = "ISO-8601 or Unix seconds; since also takes a span before until, e.g. 1
 Bound = Annotated[str | None, Query(max_length=64, description=BOUNDS)]
 CURSOR_EXPIRED = "Invalid or expired log cursor; repeat the query without it"
 # OPEN_RL_LOG_STORE is <store> or <store>:<resource>, the resource in the store's own terms. A store reads what a selector names.
-LOG_STORES = {"cloud-logging": cloud_logging.log_page}
+LOG_STORES = {"cloud-logging": cloud_logging.log_page, "loki": loki.log_page}
 
 
 @router.get("/dashboard", include_in_schema=False)
@@ -195,6 +195,8 @@ async def logs(
   try:
     page = await page_of(resource or None, selector, since, until, cursor=cursor, limit=limit, q=q, severity=severity)
     return {**result, **page, "available": True}
+  except InvalidCursor:
+    raise HTTPException(400, CURSOR_EXPIRED) from None
   except httpx.HTTPStatusError as exc:
     if exc.response.status_code == 400 and cursor:
       raise HTTPException(400, CURSOR_EXPIRED) from None
