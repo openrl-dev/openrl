@@ -84,7 +84,7 @@ func claimNameFor(worker *openrlv1alpha1.Workload) string {
 // and a floor rounded up to whole GiB could exceed the device. The ceiling
 // rounds up, which admits nothing new. There is no node selector; that is
 // kube-scheduler's call.
-func (r *WorkloadReconciler) buildClaim(claimName string, tiers []placement.Tier) *resourcev1.ResourceClaim {
+func (r *WorkloadReconciler) buildClaimSpec(tiers []placement.Tier) resourcev1.ResourceClaimSpec {
 	subrequests := make([]resourcev1.DeviceSubRequest, len(tiers))
 	for i, tier := range tiers {
 		bounds := fmt.Sprintf(`device.capacity["%s"].memory.compareTo(quantity("%d")) >= 0 && device.capacity["%s"].memory.compareTo(quantity("%dGi")) <= 0`,
@@ -99,7 +99,17 @@ func (r *WorkloadReconciler) buildClaim(claimName string, tiers []placement.Tier
 			}},
 		}
 	}
+	return resourcev1.ResourceClaimSpec{
+		Devices: resourcev1.DeviceClaim{
+			Requests: []resourcev1.DeviceRequest{{
+				Name:           podClaimName,
+				FirstAvailable: subrequests,
+			}},
+		},
+	}
+}
 
+func (r *WorkloadReconciler) buildClaim(claimName string, tiers []placement.Tier) *resourcev1.ResourceClaim {
 	return &resourcev1.ResourceClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      claimName,
@@ -108,15 +118,31 @@ func (r *WorkloadReconciler) buildClaim(claimName string, tiers []placement.Tier
 			// and the allocated shape is DRA's answer in status.
 			Labels: map[string]string{LabelManaged: "true"},
 		},
-		Spec: resourcev1.ResourceClaimSpec{
-			Devices: resourcev1.DeviceClaim{
-				Requests: []resourcev1.DeviceRequest{{
-					Name:           podClaimName,
-					FirstAvailable: subrequests,
-				}},
+		Spec: r.buildClaimSpec(tiers),
+	}
+}
+
+// buildClaimTemplate builds a GA DRA ResourceClaimTemplate for an exclusive
+// workload. Core Kubernetes instantiates the Pod-owned ResourceClaim and GCs
+// it when the pod terminates.
+func (r *WorkloadReconciler) buildClaimTemplate(worker *openrlv1alpha1.Workload, name string, tiers []placement.Tier) (*resourcev1.ResourceClaimTemplate, error) {
+	tmpl := &resourcev1.ResourceClaimTemplate{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: r.Namespace,
+			Labels:    map[string]string{LabelManaged: "true", LabelWorker: sanitizeLabel(worker.Name)},
+		},
+		Spec: resourcev1.ResourceClaimTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{
+				Labels: map[string]string{LabelManaged: "true"},
 			},
+			Spec: r.buildClaimSpec(tiers),
 		},
 	}
+	if err := controllerutil.SetControllerReference(worker, tmpl, r.Scheme()); err != nil {
+		return nil, fmt.Errorf("set owner of claim template %s: %w", name, err)
+	}
+	return tmpl, nil
 }
 
 // workerContainerName is the container in the template that consumes the
@@ -182,7 +208,7 @@ func validateTemplate(worker *openrlv1alpha1.Workload) error {
 // knowable before placement, the controller's stamps for everything
 // placement decided. The template was already validated at the top of
 // place(), the only path here.
-func (r *WorkloadReconciler) renderPod(worker *openrlv1alpha1.Workload, podName, claimName string, prefs []placement.NodePreference) (*corev1.Pod, error) {
+func (r *WorkloadReconciler) renderPod(worker *openrlv1alpha1.Workload, podName, claimName string, useTemplate bool, prefs []placement.NodePreference) (*corev1.Pod, error) {
 	template := worker.Spec.Template.DeepCopy()
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -193,14 +219,19 @@ func (r *WorkloadReconciler) renderPod(worker *openrlv1alpha1.Workload, podName,
 		},
 		Spec: template.Spec,
 	}
-	attachClaim(pod, worker, claimName)
-	attachTimeSliceGroup(pod, worker, claimName)
-
 	if pod.Labels == nil {
 		pod.Labels = map[string]string{}
 	}
+	if useTemplate {
+		attachClaimTemplate(pod, worker, claimName)
+		delete(pod.Labels, LabelClaim)
+	} else {
+		attachClaim(pod, worker, claimName)
+		attachTimeSliceGroup(pod, worker, claimName)
+		pod.Labels[LabelClaim] = claimName
+	}
+
 	pod.Labels["app"] = "open-rl-" + string(worker.Spec.Role) + "-worker"
-	pod.Labels[LabelClaim] = claimName
 	// Label values cap at 63 characters and forbid dots; names do neither.
 	// Labels carry sanitized identities, env vars carry the full ones.
 	pod.Labels[LabelWorker] = sanitizeLabel(worker.Name)
@@ -275,6 +306,19 @@ func attachClaim(pod *corev1.Pod, worker *openrlv1alpha1.Workload, claimName str
 		Name:              podClaimName,
 		ResourceClaimName: &claimName,
 	}}
+	attachWorkerContainerClaim(pod, worker)
+}
+
+// attachClaimTemplate points an exclusive pod at its DRA ResourceClaimTemplate.
+func attachClaimTemplate(pod *corev1.Pod, worker *openrlv1alpha1.Workload, templateName string) {
+	pod.Spec.ResourceClaims = []corev1.PodResourceClaim{{
+		Name:                      podClaimName,
+		ResourceClaimTemplateName: &templateName,
+	}}
+	attachWorkerContainerClaim(pod, worker)
+}
+
+func attachWorkerContainerClaim(pod *corev1.Pod, worker *openrlv1alpha1.Workload) {
 	name := workerContainerName(worker)
 	for i := range pod.Spec.Containers {
 		if pod.Spec.Containers[i].Name == name {
