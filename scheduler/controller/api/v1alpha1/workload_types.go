@@ -86,6 +86,8 @@ type AcceleratorSpec struct {
 // WorkloadSpec is one worker process's scheduling request. Memory arrives
 // already estimated; the controller decides how many devices to spread it
 // over and which claim to put it on, and never re-estimates.
+// +kubebuilder:validation:XValidation:rule="(!has(self.queueName) && !has(self.podGroup)) || self.exclusive",message="queueName and podGroup require exclusive: true"
+// +kubebuilder:validation:XValidation:rule="!has(self.podGroup) || (has(self.podGroupSize) && self.podGroupSize >= 2)",message="podGroup requires podGroupSize >= 2"
 type WorkloadSpec struct {
 	// Role selects which node pools may host this worker, via the
 	// openrl.io/trainer and openrl.io/sampler labels. It does not partition
@@ -124,6 +126,29 @@ type WorkloadSpec struct {
 	// accelerator: the claim reference and the time-slice group land there.
 	// +kubebuilder:default=worker
 	WorkerContainerName string `json:"workerContainerName,omitempty"`
+
+	// QueueName routes this exclusive workload's pod through a cluster queue
+	// (e.g. a Kueue LocalQueue via kueue.x-k8s.io/queue-name). Exclusive
+	// workloads use DRA ResourceClaimTemplates, which Kueue DRA accounts
+	// natively.
+	// +optional
+	QueueName string `json:"queueName,omitempty"`
+
+	// PodGroup groups multiple exclusive Workloads (e.g. trainer + sampler)
+	// into one gang-scheduled unit (kueue.x-k8s.io/pod-group-name).
+	// +optional
+	PodGroup string `json:"podGroup,omitempty"`
+
+	// PodGroupSize is the total pod count for PodGroup
+	// (kueue.x-k8s.io/pod-group-total-count). Required when PodGroup is set.
+	// +kubebuilder:validation:Minimum=2
+	// +optional
+	PodGroupSize int32 `json:"podGroupSize,omitempty"`
+
+	// PriorityClassName sets pod.Spec.PriorityClassName for queueing and
+	// preemption ordering.
+	// +optional
+	PriorityClassName string `json:"priorityClassName,omitempty"`
 
 	// Template is the complete worker pod. The API server supplies every
 	// field knowable before placement -- image, command, identity env,
@@ -221,7 +246,7 @@ type Workload struct {
 	// The spec is immutable: every field either places the worker or renders
 	// its pod, and V1 does not re-place or re-render a live worker. Change by
 	// deleting and recreating.
-	// +kubebuilder:validation:XValidation:rule="self.role == oldSelf.role && self.modelID == oldSelf.modelID && has(self.ownerID) == has(oldSelf.ownerID) && (!has(self.ownerID) || self.ownerID == oldSelf.ownerID) && has(self.trainingKind) == has(oldSelf.trainingKind) && (!has(self.trainingKind) || self.trainingKind == oldSelf.trainingKind) && self.exclusive == oldSelf.exclusive && self.accelerator == oldSelf.accelerator",message="placement fields are immutable; delete and recreate the workload"
+	// +kubebuilder:validation:XValidation:rule="self.role == oldSelf.role && self.modelID == oldSelf.modelID && has(self.ownerID) == has(oldSelf.ownerID) && (!has(self.ownerID) || self.ownerID == oldSelf.ownerID) && has(self.trainingKind) == has(oldSelf.trainingKind) && (!has(self.trainingKind) || self.trainingKind == oldSelf.trainingKind) && self.exclusive == oldSelf.exclusive && self.accelerator == oldSelf.accelerator && has(self.queueName) == has(oldSelf.queueName) && (!has(self.queueName) || self.queueName == oldSelf.queueName) && has(self.podGroup) == has(oldSelf.podGroup) && (!has(self.podGroup) || self.podGroup == oldSelf.podGroup) && has(self.podGroupSize) == has(oldSelf.podGroupSize) && (!has(self.podGroupSize) || self.podGroupSize == oldSelf.podGroupSize) && has(self.priorityClassName) == has(oldSelf.priorityClassName) && (!has(self.priorityClassName) || self.priorityClassName == oldSelf.priorityClassName)",message="placement fields are immutable; delete and recreate the workload"
 	Spec   WorkloadSpec   `json:"spec"`
 	Status WorkloadStatus `json:"status,omitempty"`
 }

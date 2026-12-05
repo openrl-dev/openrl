@@ -235,11 +235,16 @@ func getWorker(t *testing.T, r *WorkloadReconciler, name string) *openrlv1alpha1
 
 func claimOf(t *testing.T, r *WorkloadReconciler, name string) string {
 	t.Helper()
-	claim := getWorker(t, r, name).Status.ClaimName
-	if claim == "" {
-		t.Fatalf("worker %s was not placed", name)
+	if claim := getWorker(t, r, name).Status.ClaimName; claim != "" {
+		return claim
 	}
-	return claim
+	if pod := getPod(t, r, "orw-"+name); pod != nil && len(pod.Spec.ResourceClaims) > 0 {
+		if tmpl := pod.Spec.ResourceClaims[0].ResourceClaimTemplateName; tmpl != nil && *tmpl != "" {
+			return *tmpl
+		}
+	}
+	t.Fatalf("worker %s was not placed", name)
+	return ""
 }
 
 func getPod(t *testing.T, r *WorkloadReconciler, name string) *corev1.Pod {
@@ -266,10 +271,46 @@ func envOf(container corev1.Container, name string) string {
 
 // allocateClaim plays DRA: pins the claim to the test node, which is what
 // makes it joinable. Sharing decisions only ever run against allocated claims.
+// For exclusive workloads backed by a ResourceClaimTemplate, it instantiates
+// the generated ResourceClaim just like kube-controller-manager does.
 func allocateClaim(t *testing.T, r *WorkloadReconciler, name string) {
 	t.Helper()
 	var claim resourcev1.ResourceClaim
-	if err := r.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: name}, &claim); err != nil {
+	err := r.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: name}, &claim)
+	if apierrors.IsNotFound(err) {
+		var tmpl resourcev1.ResourceClaimTemplate
+		if terr := r.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: name}, &tmpl); terr != nil {
+			t.Fatalf("get claim or template %s: %v", name, terr)
+		}
+		genName := name + "-gen"
+		claim = resourcev1.ResourceClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      genName,
+				Namespace: testNamespace,
+				Labels:    tmpl.Spec.ObjectMeta.Labels,
+			},
+			Spec: tmpl.Spec.Spec,
+		}
+		if cerr := r.Create(context.Background(), &claim); cerr != nil {
+			t.Fatalf("instantiate claim %s from template %s: %v", genName, name, cerr)
+		}
+		var pods corev1.PodList
+		if lerr := r.List(context.Background(), &pods, client.InNamespace(testNamespace)); lerr != nil {
+			t.Fatalf("list pods for template %s: %v", name, lerr)
+		}
+		for i := range pods.Items {
+			p := &pods.Items[i]
+			if len(p.Spec.ResourceClaims) > 0 && p.Spec.ResourceClaims[0].ResourceClaimTemplateName != nil && *p.Spec.ResourceClaims[0].ResourceClaimTemplateName == name {
+				p.Status.ResourceClaimStatuses = []corev1.PodResourceClaimStatus{{
+					Name:              podClaimName,
+					ResourceClaimName: &genName,
+				}}
+				if uerr := r.Status().Update(context.Background(), p); uerr != nil {
+					t.Fatalf("publish generated claim %s on pod %s: %v", genName, p.Name, uerr)
+				}
+			}
+		}
+	} else if err != nil {
 		t.Fatalf("get claim %s: %v", name, err)
 	}
 	claim.Status.Allocation = &resourcev1.AllocationResult{
@@ -612,16 +653,22 @@ func TestLoRAKeepsTrainerAndSamplerSeparateUnderContention(t *testing.T) {
 		t.Fatalf("unallocated sampler phase %q, want Pending", got)
 	}
 
-	// Once capacity arrives, the original claim is used. A controller restart
-	// must preserve both independent assignments.
+	// Once capacity arrives, the generated claim is recorded. A controller
+	// restart must preserve both concrete generated claim assignments.
 	allocateClaim(t, r, samplerClaim)
+	runReconcile(t, r, "trainer")
 	runReconcile(t, r, "sampler")
+	trainerGen := getWorker(t, r, "trainer").Status.ClaimName
+	samplerGen := getWorker(t, r, "sampler").Status.ClaimName
+	if trainerGen == "" || samplerGen == "" || trainerGen == samplerGen {
+		t.Fatalf("expected distinct concrete generated claims, got trainer=%q sampler=%q", trainerGen, samplerGen)
+	}
 	restarted := newReconciler(t)
 	restarted.Client = r.Client
 	restarted.PlacementStrategy = placement.StrategyBinPack
 	settle(t, restarted, "trainer", "sampler")
-	if claimOf(t, restarted, "trainer") != trainerClaim || claimOf(t, restarted, "sampler") != samplerClaim {
-		t.Fatal("LoRA assignments changed after restart")
+	if gotT, gotS := getWorker(t, restarted, "trainer").Status.ClaimName, getWorker(t, restarted, "sampler").Status.ClaimName; gotT != trainerGen || gotS != samplerGen {
+		t.Fatalf("LoRA generated claims changed after restart: got (%q, %q), want (%q, %q)", gotT, gotS, trainerGen, samplerGen)
 	}
 }
 
@@ -1271,9 +1318,9 @@ func TestRoleLabelFalseDeniesTheRole(t *testing.T) {
 	}
 }
 
-// A MultiGPU workload cuts one claim for exactly its device count with a
-// per-device floor, holds an exclusive seat, and one that no node can hold
-// says so rather than waiting.
+// A MultiGPU workload is never shareable, so it uses a ResourceClaimTemplate
+// for exactly its device count (even with exclusive: false) and creates zero
+// ClaimLedgers. One that no node can hold says so rather than cutting a template.
 func TestMultiGPUWorkloadCutsAnExactCountExclusiveClaim(t *testing.T) {
 	pair := worker("tp2", "model-a", openrlv1alpha1.RoleTrainer, "24Gi")
 	pair.Spec.Accelerator = openrlv1alpha1.AcceleratorSpec{Mode: openrlv1alpha1.AcceleratorModeMultiGPU, Devices: 2, Memory: resource.MustParse("24Gi")}
@@ -1281,24 +1328,31 @@ func TestMultiGPUWorkloadCutsAnExactCountExclusiveClaim(t *testing.T) {
 
 	runReconcile(t, r, "tp2")
 	placed := getWorker(t, r, "tp2")
-	if placed.Status.Phase != openrlv1alpha1.PhasePlacing || placed.Status.ClaimName == "" {
-		t.Fatalf("status = %+v, want Placing with a claim", placed.Status)
+	if placed.Status.Phase != openrlv1alpha1.PhasePlacing || placed.Status.PodName == "" {
+		t.Fatalf("status = %+v, want Placing with a pod", placed.Status)
 	}
-	var claim resourcev1.ResourceClaim
-	if err := r.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: placed.Status.ClaimName}, &claim); err != nil {
-		t.Fatalf("claim: %v", err)
+	if placed.Status.ClaimName != "" {
+		t.Fatalf("status.ClaimName = %q, want empty until pod.Status.ResourceClaimStatuses populates", placed.Status.ClaimName)
 	}
-	tiers := claim.Spec.Devices.Requests[0].FirstAvailable
+	tmplName := claimNameFor(pair)
+	var tmpl resourcev1.ResourceClaimTemplate
+	if err := r.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: tmplName}, &tmpl); err != nil {
+		t.Fatalf("claim template: %v", err)
+	}
+	tiers := tmpl.Spec.Spec.Devices.Requests[0].FirstAvailable
 	if len(tiers) != 1 || tiers[0].Count != 2 {
 		t.Fatalf("firstAvailable = %+v, want one two-device tier", tiers)
 	}
 	cel := tiers[0].Selectors[0].CEL.Expression
 	if !strings.Contains(cel, fmt.Sprintf(`quantity("%d")) >= 0`, 24*placement.GiB)) || !strings.Contains(cel, `quantity("96Gi")) <= 0`) {
-		t.Errorf("claim CEL = %q, want the 24Gi per-device floor and the 96Gi ceiling", cel)
+		t.Errorf("claim template CEL = %q, want the 24Gi per-device floor and the 96Gi ceiling", cel)
 	}
-	ledger := getLedger(t, r, ledgerNameFor(placed.Status.ClaimName))
-	if len(ledger.Spec.Seats) != 1 || !ledger.Spec.Seats[0].Exclusive {
-		t.Fatalf("seats = %+v, want one exclusive seat for the group", ledger.Spec.Seats)
+	var ledgers openrlv1alpha1.ClaimLedgerList
+	if err := r.List(context.Background(), &ledgers, client.InNamespace(testNamespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(ledgers.Items) != 0 {
+		t.Fatalf("ledgers = %d, want 0 for MultiGPU template workload", len(ledgers.Items))
 	}
 
 	// Four devices on a two-device node: never, and the reason names the shape.
@@ -1309,8 +1363,8 @@ func TestMultiGPUWorkloadCutsAnExactCountExclusiveClaim(t *testing.T) {
 	}
 	runReconcile(t, r, "tp4")
 	waiting := getWorker(t, r, "tp4")
-	if waiting.Status.ClaimName != "" || !strings.Contains(waiting.Status.Reason, "4 device(s)") {
-		t.Fatalf("status = %+v, want no claim and a reason naming four devices", waiting.Status)
+	if waiting.Status.PodName != "" || !strings.Contains(waiting.Status.Reason, "4 device(s)") {
+		t.Fatalf("status = %+v, want no pod and a reason naming four devices", waiting.Status)
 	}
 }
 
@@ -1343,5 +1397,241 @@ func TestWorkerStatusRecordsItsPlacementInterval(t *testing.T) {
 	released := getWorker(t, r, "w-a").Status
 	if released.ReleasedAt == nil || !released.PlacedAt.Equal(placed.PlacedAt) {
 		t.Fatalf("status = %+v, want releasedAt stamped and placedAt kept", released)
+	}
+}
+
+func TestExclusiveWorkloadUsesClaimTemplateAndStampsKueuePodGroup(t *testing.T) {
+	trainer := trainerWorker("hero-trainer", "qwen-8b")
+	trainer.Spec.Exclusive = true
+	// Even if the input pod template carries openrl.io/claim, template-backed
+	// pods must strip it so foreignHostBytes accounts for their host memory.
+	trainer.Spec.Template.Labels = map[string]string{LabelClaim: "inherited-claim"}
+	trainer.Spec.QueueName = "gang-lq"
+	trainer.Spec.PodGroup = "gang-hero"
+	trainer.Spec.PodGroupSize = 2
+	trainer.Spec.PriorityClassName = "interactive"
+
+	r := newReconciler(t, append(enabledNode(), trainer)...)
+	settle(t, r, trainer.Name)
+
+	// Exclusive workload uses ResourceClaimTemplate, zero ClaimLedgers.
+	var ledgers openrlv1alpha1.ClaimLedgerList
+	if err := r.List(context.Background(), &ledgers, client.InNamespace(testNamespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(ledgers.Items) != 0 {
+		t.Fatalf("ledgers = %d, want 0 for exclusive ResourceClaimTemplate workload", len(ledgers.Items))
+	}
+
+	tmplName := claimNameFor(trainer)
+	var tmpl resourcev1.ResourceClaimTemplate
+	if err := r.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: tmplName}, &tmpl); err != nil {
+		t.Fatalf("expected ResourceClaimTemplate %s: %v", tmplName, err)
+	}
+	if got := getWorker(t, r, trainer.Name).Status.ClaimName; got != "" {
+		t.Fatalf("status.ClaimName = %q before ResourceClaimStatuses populates, want empty", got)
+	}
+
+	pod := getPod(t, r, "orw-"+trainer.Name)
+	if pod == nil {
+		t.Fatal("expected worker pod")
+	}
+	if len(pod.Spec.ResourceClaims) != 1 || pod.Spec.ResourceClaims[0].ResourceClaimTemplateName == nil || *pod.Spec.ResourceClaims[0].ResourceClaimTemplateName != tmplName {
+		t.Fatalf("pod resourceClaims = %+v, want ResourceClaimTemplateName=%q", pod.Spec.ResourceClaims, tmplName)
+	}
+	if pod.Labels[LabelClaim] != "" {
+		t.Fatalf("exclusive template pod should not stamp %s (must count in foreignHostBytes), got %q", LabelClaim, pod.Labels[LabelClaim])
+	}
+	if pod.Labels[kueueQueueLabel] != "gang-lq" || pod.Labels[kueuePodGroupLabel] != "gang-hero" {
+		t.Fatalf("kueue labels = %+v", pod.Labels)
+	}
+	if pod.Annotations[kueuePodGroupTotalCountAnno] != "2" || pod.Annotations[kueuePodGroupRetriableAnno] != "false" {
+		t.Fatalf("kueue annotations = %+v", pod.Annotations)
+	}
+	if pod.Spec.PriorityClassName != "interactive" {
+		t.Fatalf("priorityClassName = %q, want interactive", pod.Spec.PriorityClassName)
+	}
+
+	// While Kueue holds scheduling gates, Workload stays Pending with SchedulingGated
+	// and leaves ClaimName unset.
+	pod.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/admission"}}
+	if err := r.Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	runReconcile(t, r, trainer.Name)
+	if w := getWorker(t, r, trainer.Name); w.Status.Phase != openrlv1alpha1.PhasePending || !strings.Contains(w.Status.Reason, "SchedulingGated") || w.Status.ClaimName != "" {
+		t.Fatalf("gated status = (%q, %q, claim=%q), want Pending / SchedulingGated / empty claim", w.Status.Phase, w.Status.Reason, w.Status.ClaimName)
+	}
+
+	// Time spent SchedulingGated must NOT immediately trigger PlacementTimeout
+	// once Kueue removes the gate: clearing the gate resets Placed's transition
+	// time immediately even before kube-scheduler writes an Unschedulable verdict.
+	wGated := getWorker(t, r, trainer.Name)
+	wGated.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-2 * time.Hour))
+	if err := r.Status().Update(context.Background(), wGated); err != nil {
+		t.Fatal(err)
+	}
+	r.PlacementTimeout = 5 * time.Minute
+	pod = getPod(t, r, "orw-"+trainer.Name)
+	pod.Spec.SchedulingGates = nil
+	if err := r.Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	runReconcile(t, r, trainer.Name)
+	if w := getWorker(t, r, trainer.Name); isSchedulingGated(w) || w.Status.Phase != openrlv1alpha1.PhasePlacing {
+		t.Fatalf("after gate cleared: phase=%q conditions=%+v, want Placing with non-gated condition", w.Status.Phase, w.Status.Conditions)
+	}
+	markUnschedulable(t, r, trainer.Name, time.Now())
+	runReconcile(t, r, trainer.Name)
+	if w := getWorker(t, r, trainer.Name); w.Status.Phase != openrlv1alpha1.PhasePending {
+		t.Fatalf("first Unschedulable right after SchedulingGated: phase = %q (reason=%q), want Pending (clock reset)", w.Status.Phase, w.Status.Reason)
+	}
+	r.PlacementTimeout = 0
+
+	// Simulate pod binding to a node BEFORE ResourceClaimStatuses populates, then
+	// ResourceClaimStatuses populating on a subsequent reconcile: trackPlacement
+	// must NOT treat "" -> generatedClaimName as a claim move/release.
+	pod = getPod(t, r, "orw-"+trainer.Name)
+	pod.Spec.NodeName = testNode
+	if err := r.Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	pod = getPod(t, r, "orw-"+trainer.Name)
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}
+	pod.Status.Phase = corev1.PodRunning
+	if err := r.Status().Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	runReconcile(t, r, trainer.Name)
+	placedBefore := getWorker(t, r, trainer.Name).Status
+	if placedBefore.NodeName != testNode || placedBefore.PlacedAt == nil || placedBefore.ReleasedAt != nil {
+		t.Fatalf("before claim status populated: status = %+v, want placed on %s", placedBefore, testNode)
+	}
+
+	genClaim := "orw-hero-trainer-gpu-abc12"
+	pod = getPod(t, r, "orw-"+trainer.Name)
+	pod.Status.ResourceClaimStatuses = []corev1.PodResourceClaimStatus{{
+		Name:              podClaimName,
+		ResourceClaimName: &genClaim,
+	}}
+	if err := r.Status().Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	runReconcile(t, r, trainer.Name)
+	placedAfter := getWorker(t, r, trainer.Name).Status
+	if placedAfter.ClaimName != genClaim || placedAfter.NodeName != testNode || placedAfter.ReleasedAt != nil {
+		t.Fatalf("after claim status populated: status = %+v, want ClaimName=%q, NodeName=%s, ReleasedAt=nil", placedAfter, genClaim, testNode)
+	}
+
+	// If the placed pod disappears, creating a replacement pod must clear the
+	// old placement identity and close the previous placement interval.
+	if err := r.Delete(context.Background(), getPod(t, r, "orw-"+trainer.Name)); err != nil {
+		t.Fatal(err)
+	}
+	runReconcile(t, r, trainer.Name)
+	replaced := getWorker(t, r, trainer.Name).Status
+	if replaced.ClaimName != "" || replaced.NodeName != "" || replaced.ReleasedAt == nil {
+		t.Fatalf("replacement pod status = %+v, want cleared ClaimName/NodeName and ReleasedAt set", replaced)
+	}
+
+	// Teardown deletes Pod and ResourceClaimTemplate cleanly.
+	if err := r.Delete(context.Background(), getWorker(t, r, trainer.Name)); err != nil {
+		t.Fatal(err)
+	}
+	runReconcile(t, r, trainer.Name)
+	runReconcile(t, r, trainer.Name)
+	var gone resourcev1.ResourceClaimTemplate
+	if err := r.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: tmplName}, &gone); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected ResourceClaimTemplate %s deleted on teardown, got err=%v", tmplName, err)
+	}
+}
+
+func TestExclusiveWorkloadWaitsForTerminatingClaimTemplate(t *testing.T) {
+	trainer := trainerWorker("reused-trainer", "qwen-8b")
+	trainer.Spec.Exclusive = true
+	now := metav1.Now()
+	dying := &resourcev1.ResourceClaimTemplate{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              claimNameFor(trainer),
+			Namespace:         testNamespace,
+			Finalizers:        []string{"test.openrl.io/hold"},
+			DeletionTimestamp: &now,
+		},
+	}
+
+	r := newReconciler(t, append(enabledNode(), trainer, dying)...)
+	res := runReconcile(t, r, trainer.Name)
+	if res.RequeueAfter == 0 {
+		t.Fatalf("expected requeue while predecessor template is terminating")
+	}
+	if pod := getPod(t, r, "orw-"+trainer.Name); pod != nil {
+		t.Fatalf("must not create pod against a terminating ResourceClaimTemplate")
+	}
+	st := getWorker(t, r, trainer.Name).Status
+	if st.Phase != openrlv1alpha1.PhasePending || !strings.Contains(st.Reason, "WaitingForPredecessorClaim") {
+		t.Fatalf("status = %+v, want Pending WaitingForPredecessorClaim", st)
+	}
+}
+
+func TestNonExclusiveWorkloadRejectsQueueFields(t *testing.T) {
+	fft := trainerWorker("shared-fft", "qwen-8b")
+	fft.Spec.Exclusive = false
+	fft.Spec.QueueName = "gang-lq"
+	r := newReconciler(t, append(enabledNode(), fft)...)
+	runReconcile(t, r, fft.Name)
+	if w := getWorker(t, r, fft.Name); w.Status.Phase != openrlv1alpha1.PhaseFailed {
+		t.Fatalf("non-exclusive workload with queueName phase = %q, want Failed", w.Status.Phase)
+	}
+}
+
+func TestExclusivePodGroupRequiresQueueName(t *testing.T) {
+	trainer := trainerWorker("gang-no-queue", "qwen-8b")
+	trainer.Spec.Exclusive = true
+	trainer.Spec.PodGroup = "gang-hero"
+	trainer.Spec.PodGroupSize = 2
+	r := newReconciler(t, append(enabledNode(), trainer)...)
+	runReconcile(t, r, trainer.Name)
+	if w := getWorker(t, r, trainer.Name); w.Status.Phase != openrlv1alpha1.PhaseFailed || !strings.Contains(w.Status.Reason, "spec.queueName") {
+		t.Fatalf("podGroup without queueName status = (%q, %q), want Failed mentioning spec.queueName", w.Status.Phase, w.Status.Reason)
+	}
+}
+
+func TestSharedWorkloadAppliesPriorityClassName(t *testing.T) {
+	fft := trainerWorker("shared-priority", "qwen-8b")
+	fft.Spec.Exclusive = false
+	fft.Spec.PriorityClassName = "interactive"
+	r := newReconciler(t, append(enabledNode(), fft)...)
+	runReconcile(t, r, fft.Name)
+	pod := getPod(t, r, "orw-"+fft.Name)
+	if pod == nil {
+		t.Fatal("expected shared worker pod")
+	}
+	if pod.Spec.PriorityClassName != "interactive" {
+		t.Fatalf("shared pod priorityClassName = %q, want interactive", pod.Spec.PriorityClassName)
+	}
+}
+
+func TestQueuedWorkloadDoesNotExpireWhenGateMissed(t *testing.T) {
+	trainer := trainerWorker("missed-gate", "qwen-8b")
+	trainer.Spec.Exclusive = true
+	trainer.Spec.QueueName = "gang-lq"
+	trainer.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Hour))
+
+	r := newReconciler(t, append(enabledNode(), trainer)...)
+	r.PlacementTimeout = 5 * time.Minute
+	runReconcile(t, r, trainer.Name)
+
+	// Simulate controller missing pod.Spec.SchedulingGates completely while
+	// Kueue held the pod past PlacementTimeout, then seeing Unschedulable right
+	// after admission.
+	w := getWorker(t, r, trainer.Name)
+	w.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-2 * time.Hour))
+	if err := r.Status().Update(context.Background(), w); err != nil {
+		t.Fatal(err)
+	}
+	markUnschedulable(t, r, trainer.Name, time.Now())
+	runReconcile(t, r, trainer.Name)
+	if got := getWorker(t, r, trainer.Name); got.Status.Phase != openrlv1alpha1.PhasePending {
+		t.Fatalf("first Unschedulable after missed gate: phase = %q (reason=%q), want Pending", got.Status.Phase, got.Status.Reason)
 	}
 }
