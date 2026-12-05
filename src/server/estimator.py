@@ -1,6 +1,8 @@
 """Sizes a worker from its model's parameter count."""
 
 import logging
+import math
+import os
 import re
 from dataclasses import dataclass
 
@@ -61,9 +63,11 @@ def parameter_count(base_model: str) -> int | None:
   return MODEL_TO_PARAM_COUNT.get(normalize_model_id(base_model))
 
 
-# Trainer on the device: fft 8 B/param (bf16 weights + grads + fp32 master),
-# frozen base 2 B/param; plus activations.
+# Trainer on the device: fft 8 B/param (bf16 weights + grads + optimizer),
+# frozen base 2 B/param; plus activations. FP32 master weights + fp32 AdamW
+# moments under bf16 compute add 8 B/param on device and host.
 TRAINER_DEVICE_BYTES_PER_PARAM = {"full": 8, "lora": 2}
+MASTER_WEIGHT_EXTRA_BYTES_PER_PARAM = 8
 TRAINER_DEVICE_RESERVE_BYTES = 4 * GIB
 # Sampler on the device: bf16 weights, vLLM's activation peak and CUDA graphs,
 # LoRA slot buffers (max_loras 8, rank 64) for a LoRA sampler, and a KV cache
@@ -93,6 +97,37 @@ def gib(n: int) -> str:
   return f"{-(-n // GIB)}Gi"
 
 
+def parse_gib(value: str) -> int:
+  """Parse a positive finite GiB string such as ``'240Gi'`` or ``'240'`` into bytes."""
+  raw = value.strip()
+  if not raw:
+    raise ValueError(f"Invalid GiB memory value {value!r}: must be a positive number with optional 'Gi' suffix")
+  if raw.endswith("Gi"):
+    num_str = raw[:-2].strip()
+  else:
+    num_str = raw
+  try:
+    gib_val = float(num_str)
+  except ValueError as exc:
+    raise ValueError(f"Invalid GiB memory value {value!r}: must be a positive number with optional 'Gi' suffix") from exc
+  if not math.isfinite(gib_val) or gib_val <= 0.0:
+    raise ValueError(f"Invalid GiB memory value {value!r}: must be finite and > 0")
+  return int(gib_val * GIB)
+
+
+def check_fft_trainer_host_memory() -> None:
+  """Validate ``OPEN_RL_FFT_TRAINER_HOST_MEMORY`` eagerly at API server startup."""
+  if "OPEN_RL_FFT_TRAINER_HOST_MEMORY" not in os.environ:
+    return
+  raw = os.environ["OPEN_RL_FFT_TRAINER_HOST_MEMORY"]
+  if raw == "":
+    return
+  try:
+    parse_gib(raw)
+  except ValueError as exc:
+    raise RuntimeError(f"OPEN_RL_FFT_TRAINER_HOST_MEMORY={raw!r} is invalid: {exc}") from exc
+
+
 @dataclass(frozen=True)
 class Footprint:
   accelerator_bytes: int
@@ -116,7 +151,7 @@ def sampler_device_bytes(params: int, kv_bytes_per_token: int, kind: str) -> int
   return device + kv_bytes_per_token * SAMPLER_KV_TOKENS
 
 
-def footprint(base_model: str, fine_tuning_type: str, role: str) -> Footprint:
+def footprint(base_model: str, fine_tuning_type: str, role: str, master_dtype: str | None = None) -> Footprint:
   model = normalize_model_id(base_model)
   if model not in MODEL_TO_PARAM_COUNT:
     logger.warning("No known parameter count for %r; sizing it as %s.", base_model, UNKNOWN_MODEL)
@@ -128,4 +163,10 @@ def footprint(base_model: str, fine_tuning_type: str, role: str) -> Footprint:
   else:
     device = sampler_device_bytes(params, MODEL_TO_KV_BYTES_PER_TOKEN[model], kind)
   host = params * HOST_BYTES_PER_PARAM[(kind, role)] + HOST_OVERHEAD_BYTES[role]
+  if role == "trainer" and kind == "full" and master_dtype == "float32":
+    device += params * MASTER_WEIGHT_EXTRA_BYTES_PER_PARAM
+    host += params * MASTER_WEIGHT_EXTRA_BYTES_PER_PARAM
+  override = os.getenv("OPEN_RL_FFT_TRAINER_HOST_MEMORY") if (kind, role) == ("full", "trainer") else None
+  if override:
+    host = parse_gib(override)
   return Footprint(device, host, int(host * HOST_LIMIT_FACTOR))

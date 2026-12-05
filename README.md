@@ -136,6 +136,7 @@ Detailed guides and runnable examples are structured under `docs/` and `examples
   - [Multi-GPU Training and Sampling](docs/multi-gpu.md)
   - [Configuration](docs/configuration.md)
   - [Tinker Client Compatibility](docs/tinker-client-compatibility.md)
+  - [FP32 Master Weights for Full Fine-Tuning](docs/fft-master-weights.md)
 - **Deployment**:
   - [Kubernetes Deployment Guide (GKE)](docs/setup/gke-setup.md)
   - [Harvey LAB RL on GKE](docs/setup/harvey-lab-on-gke.md)

@@ -8,7 +8,7 @@ from typing import Any, Literal
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from server.store import StateStore
-from training.types import TRAINER_BACKENDS, FFTConfig, FineTuningType, LoraConfig
+from training.types import TRAINER_BACKENDS, Dtype, FFTConfig, FineTuningType, LoraConfig
 
 K8S_NAME = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 
@@ -49,6 +49,7 @@ class TrainingModelMetadata(BaseModel):
   # Records from before the rename hold it as trainer_gpus.
   trainer_device_count: int = Field(default=1, validation_alias=AliasChoices("trainer_device_count", "trainer_gpus"))
   trainer_cp: int = 1
+  master_dtype: Dtype | None = None
   recipe: Literal["rl", "sft"] | None = None
   client_log_id: str | None = None
   # Which of the base model's shared LoRA runtimes serves this job. The API
