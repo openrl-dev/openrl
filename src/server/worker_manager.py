@@ -83,7 +83,7 @@ def owner_of(model_id: str) -> str:
 def worker_env(meta: TrainingModelMetadata, base_model: str, runtime: str, is_lora: bool, role: str) -> dict[str, str]:
   """The env every worker gets, whichever manager launches it. Time-slice
   identity is the manager's to add."""
-  shards = meta.trainer_shards() if role == "trainer" else 1
+  shards = meta.trainer_shards() if role == "trainer" else meta.sampler_device_count
   env = {
     "BASE_MODEL": base_model,
     "OPEN_RL_BASE_MODEL": base_model,

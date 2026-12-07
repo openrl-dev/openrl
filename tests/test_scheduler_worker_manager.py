@@ -637,6 +637,23 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
       with self.assertRaisesRegex(RuntimeError, "OPEN_RL_TORCHTITAN_IMAGE"):
         self.manager.ensure("job-tt-noimg", "trainer")
 
+  def test_a_multi_device_sampler_is_one_tensor_parallel_workload(self) -> None:
+    meta = {"base_model": "Qwen/Qwen3-8B", "fine_tuning_type": "full", "exclusive": True, "sampler_accel_prefs": "tpu", "sampler_device_count": 4}
+    s = self.store_with("job-tp-4", meta)
+    with patch("server.worker_manager.get_state_store", return_value=s), patch.dict(os.environ, {"OPEN_RL_TPU_SAMPLER_IMAGE": "tpu-sampler:1"}):
+      self.manager.ensure("job-tp-4", "sampler")
+
+    (sampler,) = self.api.created
+    per_device = footprint("Qwen/Qwen3-8B", "full", "sampler", "tpu", devices=4, shards=4)
+    self.assertEqual(sampler["spec"]["accelerator"], {"type": "TPU", "mode": "MultiDevice", "devices": 4, "memory": per_device.accelerator})
+    pod = sampler["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    env = {e["name"]: e.get("value") for e in container["env"]}
+    self.assertEqual(env["VLLM_TENSOR_PARALLEL_SIZE"], "4")
+    self.assertEqual(env["OPEN_RL_ACCELERATOR_MEMORY"], str(per_device.accelerator_bytes))
+    self.assertEqual(container["resources"], per_device.resources)
+    self.assertEqual([m["mountPath"] for m in container["volumeMounts"]].count("/dev/shm"), 1)
+
   def test_release_owner_deletes_a_shared_lora_pair_and_nothing_else(self) -> None:
     s = self.store_with("adapter", {"base_model": "Qwen/Qwen2.5-0.5B", "fine_tuning_type": "lora"})
     s.kv_store["open_rl:model_meta:other"] = json.dumps({"base_model": "Qwen/Qwen3-0.6B", "fine_tuning_type": "lora"})

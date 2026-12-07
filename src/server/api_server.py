@@ -293,8 +293,15 @@ class Settings(BaseModel):
     le=8,
     # Named trainer_gpus before; the old name stays accepted.
     validation_alias=AliasChoices(f"{SETTINGS_PREFIX}trainer_device_count", f"{SETTINGS_PREFIX}trainer_gpus"),
-    description="Accelerator devices the trainer drives as one data-parallel torchrun group. More than one is Automodel only "
-    "and makes the model exclusive. openrl.trainer_gpus is a deprecated name for this setting.",
+    description="Accelerator devices the trainer drives as one data-parallel torchrun group. More than one needs Automodel or "
+    "torchtitan, and makes the model exclusive. openrl.trainer_gpus is a deprecated name for this setting.",
+  )
+  sampler_device_count: int = Field(
+    default=1,
+    ge=1,
+    le=8,
+    description="Accelerator devices one sampler spreads the model over with vLLM tensor parallelism. More than one makes the "
+    "model exclusive: the sampler serves this model only.",
   )
   trainer_cp: int = Field(
     default=1,
@@ -629,6 +636,7 @@ async def _extract_and_persist_model_metadata(
     settings.sampler_accel_prefs,
     settings.exclusive,
     settings.trainer_device_count,
+    settings.sampler_device_count,
   )
   if settings.trainer_device_count > 1 and settings.trainer_backend not in ("automodel", "torchtitan"):
     raise ValueError("openrl.trainer_device_count above 1 needs openrl.trainer_backend=automodel or torchtitan")
@@ -636,6 +644,8 @@ async def _extract_and_persist_model_metadata(
     raise ValueError("openrl.trainer_cp above 1 needs openrl.trainer_backend=automodel")
   if settings.trainer_device_count > 1 and isinstance(worker_manager, LocalWorkerManager):
     raise ValueError("openrl.trainer_device_count above 1 needs a server that launches workers as pods")
+  if settings.sampler_device_count > 1 and (worker_manager is None or isinstance(worker_manager, LocalWorkerManager)):
+    raise ValueError("openrl.sampler_device_count above 1 needs a server that launches workers as pods")
   if settings.trainer_device_count % settings.trainer_cp:
     raise ValueError(f"openrl.trainer_cp={settings.trainer_cp} must divide openrl.trainer_device_count={settings.trainer_device_count}")
   weight_sync = settings.weight_sync or "delta"
@@ -665,6 +675,7 @@ async def _extract_and_persist_model_metadata(
     trainer_accel_prefs=settings.trainer_accel_prefs,
     sampler_accel_prefs=settings.sampler_accel_prefs,
     trainer_device_count=settings.trainer_device_count,
+    sampler_device_count=settings.sampler_device_count,
     trainer_cp=settings.trainer_cp,
     recipe=settings.recipe,
     client_log_id=settings.client_log_id,

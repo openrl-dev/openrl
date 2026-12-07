@@ -28,6 +28,14 @@ class TpuEngineArgsTest(unittest.TestCase):
   def test_an_fft_sampler_on_tpu_gets_the_weight_transfer_extension(self) -> None:
     self.assertEqual(args(False, on_tpu=True)["worker_extension_cls"], EXTENSION)
 
+  def test_a_multi_device_sampler_is_tensor_parallel_and_sized_over_its_devices(self) -> None:
+    env = {"VLLM_TENSOR_PARALLEL_SIZE": "4"}
+    with patch.dict(os.environ, env, clear=True), patch("server.vllm_options.detected_device_memory_bytes", return_value=32 * 2**30):
+      tp = engine_args(False)
+    self.assertEqual(tp["tensor_parallel_size"], 4)
+    self.assertEqual((tp["max_num_seqs"], tp["max_num_batched_tokens"]), (256, 16384))
+    self.assertNotIn("tensor_parallel_size", args(False, on_tpu=True))
+
   def test_other_samplers_keep_vllms_worker(self) -> None:
     for is_lora, on_tpu in ((False, False), (True, True), (True, False)):
       with self.subTest(is_lora=is_lora, on_tpu=on_tpu):

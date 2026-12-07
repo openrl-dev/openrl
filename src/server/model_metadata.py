@@ -52,6 +52,8 @@ class TrainingModelMetadata(BaseModel):
   sampler_accel_prefs: Accelerator = "gpu"
   # Records from before the rename hold it as trainer_gpus.
   trainer_device_count: int = Field(default=1, validation_alias=AliasChoices("trainer_device_count", "trainer_gpus"))
+  # Devices one sampler spreads the model over with tensor parallelism.
+  sampler_device_count: int = 1
   trainer_cp: int = 1
   recipe: Literal["rl", "sft"] | None = None
   client_log_id: str | None = None
@@ -69,14 +71,14 @@ class TrainingModelMetadata(BaseModel):
   def shares_gpu(self) -> bool:
     """Whether other workers may time-slice this job's GPUs. An FFT worker
     suspends between turns. A LoRA worker cannot, so its GPUs are never shared.
-    A multi-GPU trainer is a torchrun group, which cannot park either."""
-    return self.fine_tuning_type != "lora" and not self.exclusive and self.trainer_device_count == 1
+    A multi-device trainer or sampler cannot park either."""
+    return self.fine_tuning_type != "lora" and not self.exclusive and self.trainer_device_count == 1 and self.sampler_device_count == 1
 
   def shares_runtime(self) -> bool:
     """Whether this job's workers may serve other jobs too. A LoRA worker serves
-    many jobs, one adapter each. An FFT worker serves one job. A multi-GPU
-    trainer is sized for its job, so it serves only that job."""
-    return self.fine_tuning_type == "lora" and not self.exclusive and self.trainer_device_count == 1
+    many jobs, one adapter each. An FFT worker serves one job. A multi-device
+    trainer or sampler is sized for its job, so it serves only that job."""
+    return self.fine_tuning_type == "lora" and not self.exclusive and self.trainer_device_count == 1 and self.sampler_device_count == 1
 
   def trainer_shards(self) -> int:
     """How many devices split the trainer's weights, gradients and optimizer state. The torchtitan trainer shards

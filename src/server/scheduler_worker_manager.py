@@ -135,8 +135,8 @@ def describe_worker(model_id: str, role: str) -> Worker:
   pool = meta.pool(runtime) if role == "sampler" else None
   exclusive = not meta.shares_gpu()
   accelerator = meta.accelerator_for(role)
-  devices = meta.trainer_device_count if role == "trainer" else 1
-  shards = meta.trainer_shards() if role == "trainer" else 1
+  devices = meta.trainer_device_count if role == "trainer" else meta.sampler_device_count
+  shards = meta.trainer_shards() if role == "trainer" else devices
   size = footprint(base_model, meta.fine_tuning_type, role, accelerator, devices=devices, shards=shards)
   return Worker(role, runtime, base_model, is_lora, exclusive, meta, size, pod_spec(accelerator, role), devices, pool=pool)
 
@@ -176,6 +176,9 @@ def pod_env(worker: Worker) -> list[dict[str, Any]]:
   # The launcher checks the node's TPU chip count against it.
   if torchtitan_trainer(worker):
     values["OPEN_RL_TRAINER_DEVICE_COUNT"] = str(worker.devices)
+  # vLLM runs one worker per device and splits the model over them.
+  if worker.role == "sampler" and worker.devices > 1:
+    values["VLLM_TENSOR_PARALLEL_SIZE"] = str(worker.devices)
   values.update(worker.pod_spec.env)
   # No other worker shares an exclusive worker's GPUs, so it never parks.
   if worker.exclusive:

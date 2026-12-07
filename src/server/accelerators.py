@@ -26,6 +26,7 @@ def check_supported(
   sampler: Accelerator,
   exclusive: bool,
   trainer_device_count: int = 1,
+  sampler_device_count: int = 1,
 ) -> None:
   """Refuse a model whose workers could land where they cannot run."""
   # Time slicing parks FFT workers with vLLM sleep mode and CPU offload, which TPU workers lack.
@@ -37,6 +38,9 @@ def check_supported(
   # torchtitan's TPU stack shards full fine-tuning over the chips of a node.
   if trainer_backend == "torchtitan" and not (trainer == "tpu" and trainer_device_count > 1):
     raise ValueError("openrl.trainer_backend=torchtitan needs a TPU trainer with openrl.trainer_device_count above 1")
+  # vllm-torchtpu does not yet serve LoRA across tensor-parallel ranks (vllm-project/vllm-torchtpu#3605).
+  if fine_tuning_type == "lora" and sampler == "tpu" and sampler_device_count > 1:
+    raise ValueError("openrl.sampler_device_count above 1 on TPU supports full fine-tuning only")
 
 
 @dataclass(frozen=True)

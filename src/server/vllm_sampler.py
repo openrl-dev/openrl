@@ -178,6 +178,11 @@ def make_engine(sleep_mode: bool, is_lora: bool) -> Any:
   # inherits this. Operators can set the variable to 0 to opt back in.
   os.environ.setdefault("VLLM_NO_USAGE_STATS", "1")
   args = engine_args(is_lora, sleep_mode=sleep_mode)
+  # Each tensor-parallel worker fetches the model itself, and together they race on the lock files of a shared cache.
+  if args.get("tensor_parallel_size", 1) > 1 and not os.path.isdir(os.environ["BASE_MODEL"]):
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(os.environ["BASE_MODEL"])
   if transfer := args.get("weight_transfer_config"):
     args["weight_transfer_config"] = WeightTransferConfig(**transfer)
   return AsyncLLMEngine.from_engine_args(AsyncEngineArgs(model=os.environ["BASE_MODEL"], **args))

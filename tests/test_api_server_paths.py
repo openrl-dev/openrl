@@ -850,6 +850,21 @@ class TrainerBackendTest(ApiServerTest):
       self.assertEqual(cp.status_code, 400)
       self.assertIn("openrl.trainer_cp above 1", cp.json()["error"])
 
+      # Tensor-parallel sampler on TPU is accepted for FFT and refused for LoRA.
+      tp = self.post(
+        "create_model",
+        {"base_model": "Qwen/Qwen3-8B", "user_metadata": {**base, "openrl.sampler_accel_prefs": "tpu", "openrl.sampler_device_count": "4"}},
+      )
+      self.assertEqual(tp.status_code, 200, tp.text)
+      self.assertEqual(self.metadata(tp.json()["request_id"])["sampler_device_count"], 4)
+
+      tp_lora = self.post(
+        "create_model",
+        {"base_model": "Qwen/Qwen3-8B", "user_metadata": {"openrl.sampler_accel_prefs": "tpu", "openrl.sampler_device_count": "4"}},
+      )
+      self.assertEqual(tp_lora.status_code, 400)
+      self.assertIn("sampler_device_count above 1 on TPU", tp_lora.json()["error"])
+
 
 if __name__ == "__main__":
   unittest.main()
