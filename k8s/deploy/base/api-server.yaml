@@ -83,6 +83,12 @@ spec:
               name: open-rl-images
               key: tpu-trainer
               optional: true
+        - name: OPEN_RL_TORCHTITAN_IMAGE
+          valueFrom:
+            configMapKeyRef:
+              name: open-rl-images
+              key: tpu-torchtitan-trainer
+              optional: true
         - name: OPEN_RL_TPU_SAMPLER_IMAGE
           valueFrom:
             configMapKeyRef:

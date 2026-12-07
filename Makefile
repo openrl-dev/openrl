@@ -1,5 +1,5 @@
 .PHONY: server test lint fmt help render release-bundle push-vm pull-vm cluster-eval perf-compare \
-	cloud-build-api-server cloud-build-server cloud-build-client cloud-build-tpu-trainer cloud-build-tpu-sampler \
+	cloud-build-api-server cloud-build-server cloud-build-client cloud-build-tpu-trainer cloud-build-tpu-torchtitan cloud-build-tpu-sampler \
 	cloud-deploy-api-server cloud-deploy-server \
 	cloud-rollout-api-server cloud-rollout-server cloud-rollout \
 	kind-host-setup kind-create kind-api-server kind-deploy \
@@ -143,6 +143,7 @@ build-images: require-gcp-project
 	DOCKER_BUILDKIT=1 docker build -t $(CLOUD_REGISTRY)/open-rl-client:$(IMAGE_TAG) -f src/server/Dockerfile.client .
 	DOCKER_BUILDKIT=1 docker build -t $(CLOUD_REGISTRY)/open-rl-tpu-sampler:$(IMAGE_TAG) -f src/server/Dockerfile.tpu_sampler .
 	DOCKER_BUILDKIT=1 docker build -t $(CLOUD_REGISTRY)/open-rl-tpu-trainer:$(IMAGE_TAG) -f src/server/Dockerfile.tpu .
+	DOCKER_BUILDKIT=1 docker build -t $(CLOUD_REGISTRY)/open-rl-tpu-torchtitan:$(IMAGE_TAG) -f src/server/Dockerfile.torchtitan .
 
 push-images: require-gcp-project
 	docker push $(CLOUD_REGISTRY)/open-rl-server:$(IMAGE_TAG)
@@ -150,11 +151,13 @@ push-images: require-gcp-project
 	docker push $(CLOUD_REGISTRY)/open-rl-client:$(IMAGE_TAG)
 	docker push $(CLOUD_REGISTRY)/open-rl-tpu-sampler:$(IMAGE_TAG)
 	docker push $(CLOUD_REGISTRY)/open-rl-tpu-trainer:$(IMAGE_TAG)
+	docker push $(CLOUD_REGISTRY)/open-rl-tpu-torchtitan:$(IMAGE_TAG)
 	kubectl set image deployment/open-rl-api-server api-server=$(CLOUD_REGISTRY)/open-rl-api-server:$(IMAGE_TAG) 2>/dev/null || true
 	kubectl set image daemonset/open-rl-accel-timeslicer accel-timeslicer=$(CLOUD_REGISTRY)/open-rl-server:$(IMAGE_TAG) 2>/dev/null || true
 	kubectl set env deployment/open-rl-api-server \
 	  OPEN_RL_WORKER_IMAGE=$(CLOUD_REGISTRY)/open-rl-server:$(IMAGE_TAG) \
 	  OPEN_RL_TPU_TRAINER_IMAGE=$(CLOUD_REGISTRY)/open-rl-tpu-trainer:$(IMAGE_TAG) \
+	  OPEN_RL_TORCHTITAN_IMAGE=$(CLOUD_REGISTRY)/open-rl-tpu-torchtitan:$(IMAGE_TAG) \
 	  OPEN_RL_TPU_SAMPLER_IMAGE=$(CLOUD_REGISTRY)/open-rl-tpu-sampler:$(IMAGE_TAG) 2>/dev/null || true
 
 # --- Cloud Build ------------------------------------------------------------
@@ -167,8 +170,9 @@ push-images: require-gcp-project
 #                                #   k8s_worker_manager.py, store.py
 #   make cloud-rollout-server    # CUDA worker image, ~20-40 min
 #   make cloud-rollout           # both, plus the client image
-#   make cloud-build-tpu-trainer # TPU trainer image
-#   make cloud-build-tpu-sampler # TPU sampler image
+#   make cloud-build-tpu-trainer    # TPU trainer image
+#   make cloud-build-tpu-torchtitan # TorchTitan multi-chip TPU trainer image
+#   make cloud-build-tpu-sampler    # TPU sampler image
 #
 # Tag for cloud-built images. A dirty tree gets a unique -dev<stamp> suffix so
 # uncommitted work never reuses the committed sha's tag, and so the kubelet is
@@ -200,6 +204,9 @@ cloud-build-client: require-gcp-project
 
 cloud-build-tpu-trainer: require-gcp-project
 	$(CLOUD_BUILD) --substitutions=_IMAGE=$(CLOUD_REGISTRY)/open-rl-tpu-trainer,_DOCKERFILE=src/server/Dockerfile.tpu,_TAG=$(CLOUD_IMAGE_TAG) .
+
+cloud-build-tpu-torchtitan: require-gcp-project
+	$(CLOUD_BUILD) --substitutions=_IMAGE=$(CLOUD_REGISTRY)/open-rl-tpu-torchtitan,_DOCKERFILE=src/server/Dockerfile.torchtitan,_TAG=$(CLOUD_IMAGE_TAG) .
 
 cloud-build-tpu-sampler: require-gcp-project
 	$(CLOUD_BUILD) --substitutions=_IMAGE=$(CLOUD_REGISTRY)/open-rl-tpu-sampler,_DOCKERFILE=src/server/Dockerfile.tpu_sampler,_TAG=$(CLOUD_IMAGE_TAG) .
@@ -339,7 +346,7 @@ dashboard-apply:
 # Images published by .github/workflows/build-and-push.yml. The names must match
 # the manifests exactly or the pin silently does nothing.
 IMAGE_REPO     ?= ghcr.io/openrl-dev/openrl
-RELEASE_IMAGES ?= server api-server client scheduler tpu-trainer tpu-sampler
+RELEASE_IMAGES ?= server api-server client scheduler tpu-trainer tpu-torchtitan-trainer tpu-sampler
 # Gitignored; the release job uploads everything in here.
 DIST_DIR       ?= dist
 # Optional storage class and size for the shared volume (open-rl-shared-pvc);

@@ -1,0 +1,78 @@
+# syntax=docker/dockerfile:1
+
+# The torchtitan trainer image: the TPU trainer image (src/server/Dockerfile.tpu)
+# plus google-pytorch/torchtitan and the packages it imports. It is its own
+# image because torchtitan pulls in jax, tokamax, triton and torchao, which
+# must not enter the project's lock. The API server names it in
+# OPEN_RL_TORCHTITAN_IMAGE and starts the trainer pod through
+# training.tpu_launch, one rank per TPU chip.
+
+FROM ubuntu:22.04
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    DEBIAN_FRONTEND=noninteractive \
+    UV_FROZEN=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    git \
+    libgoogle-perftools4 \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc.so.4
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uv/bin/uv
+ENV PATH="/uv/bin:$PATH"
+
+RUN uv python install 3.12
+
+WORKDIR /app
+
+COPY pyproject.toml .
+COPY uv.lock .
+
+ENV UV_LINK_MODE=copy \
+    UV_COMPILE_BYTECODE=1 \
+    UV_NO_SYNC=1
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-install-project --extra tpu --extra cluster
+
+# Fetch google-pytorch/torchtitan at a pinned commit.
+ARG TORCHTITAN_COMMIT=d4014d3792d96fbf2cc5b0501e17a93a5e5c1c72
+RUN git clone --filter=blob:none --no-checkout https://github.com/google-pytorch/torchtitan.git /opt/torchtitan \
+    && git -C /opt/torchtitan checkout "${TORCHTITAN_COMMIT}" \
+    && rm -rf /opt/torchtitan/.git
+
+# torchtitan's imports, on top of the locked venv. The constraints keep torch,
+# torch-tpu and the packages they were locked with where the lock put them, so
+# the install fails instead of moving them. jax is pinned to 0.12.0.1 to match
+# the locked libtpu (0.0.51) and torchtitan/experiments/tpu/requirements.txt.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip freeze --python /app/.venv/bin/python | grep -i -E '^(torch|torch-tpu|jax|jaxlib|libtpu|numpy|transformers|safetensors)==' > /tmp/constraints.txt \
+    && cat /tmp/constraints.txt \
+    && uv pip install --python /app/.venv/bin/python -c /tmp/constraints.txt \
+       psutil "tyro>=1.0.5" "spmd_types==0.3.2" "attn-gym[linear]==0.0.8" einops tensorboard "grain==0.2.18" \
+       frozendict portpicker absl-py triton "torchao==0.17.0" \
+       "jax==0.12.0.1" "jaxlib==0.12.0.1" "tokamax==0.0.19.dev20261203" \
+       "ml-goodput-measurement==0.2.3" \
+       "torch_remat @ git+https://github.com/meta-pytorch/remat.git@d302699b1c58f83fa2c7b03bc2593967e9530335" \
+    && uv pip freeze --python /app/.venv/bin/python | grep -i -E '^(torch|torch-tpu|jax|jaxlib|libtpu|tokamax|torchao|triton|spmd|transformers)'
+
+COPY . .
+
+RUN uv sync --frozen --extra tpu --extra cluster --inexact
+
+# The worker's load line names the torchtitan commit it runs.
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONPATH="/app/src:/app:/opt/torchtitan" \
+    OPEN_RL_DEVICE=tpu \
+    TORCH_TPU_DEFER_AND_FUSE=1 \
+    OPEN_RL_TRAINER_BACKEND=torchtitan \
+    OPEN_RL_TORCHTITAN_COMMIT=${TORCHTITAN_COMMIT}
+
+# Verify TorchTitan Qwen3 (tied & untied) parity against Hugging Face on CPU during image build.
+RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 OPEN_RL_DEVICE=cpu uv run --no-sync python -m unittest tests.torchtitan_parity
+
+CMD ["uv", "run", "python", "-u", "-m", "server.training_requests_processor"]
