@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, cast
 
 try:
@@ -17,6 +19,7 @@ except ImportError:
   tinker = cast(Any, None)
   types = cast(Any, None)
 
+MODEL_ID_RE = re.compile(r"(?:initialized for (?:model|session) |model_id=|tinker://)([a-f0-9-]+)")
 _TAG_LOCK = threading.Lock()
 
 
@@ -36,6 +39,10 @@ def accel() -> str:
 
 def steps() -> int:
   return int(os.getenv("STEPS", "5"))
+
+
+def log_root() -> Path:
+  return Path(os.getenv("E2E_LOG_DIR", "/tmp/open-rl-e2e"))
 
 
 def http_json(path: str, payload: dict[str, Any] | None = None) -> Any:
