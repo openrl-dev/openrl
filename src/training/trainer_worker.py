@@ -572,11 +572,12 @@ class BaseTrainerWorker:
     return out
 
   def _unpack_blob_tensors(self, raw: bytes) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+    """Unpack a binary top-K blob into CPU tensors so padding stays host-side."""
     ids_bytes, lps_bytes, k, length = unpack_topk_blob(raw)
     if length == 0 or k == 0:
       return (
-        torch.zeros((0, k), dtype=torch.long, device=self.device),
-        torch.full((0, k), TOPK_MASK_LOGPROB, dtype=torch.float32, device=self.device),
+        torch.zeros((0, k), dtype=torch.long),
+        torch.full((0, k), TOPK_MASK_LOGPROB, dtype=torch.float32),
         k,
         0,
       )
@@ -587,8 +588,8 @@ class BaseTrainerWorker:
     if sys.byteorder != "little":
       ids_arr.byteswap()
       lps_arr.byteswap()
-    ids_t = torch.tensor(ids_arr, dtype=torch.long, device=self.device).reshape(length, k)
-    lps_t = torch.tensor(lps_arr, dtype=torch.float32, device=self.device).reshape(length, k)
+    ids_t = torch.tensor(ids_arr, dtype=torch.long).reshape(length, k)
+    lps_t = torch.tensor(lps_arr, dtype=torch.float32).reshape(length, k)
     return ids_t, lps_t, k, length
 
   def pad_topk_inputs(
@@ -601,7 +602,10 @@ class BaseTrainerWorker:
     """Return `(topk_token_ids [B, max_len, K], topk_logprobs [B, max_len, K])` for Score Centering.
 
     Supports inline `topk_token_ids`/`topk_logprobs` tensors as well as server-cached top-K blobs
-    referenced via Tinker 0.41.0 `loss_fn_input_spans` or `topk_sequence_id`.
+    referenced via Tinker 0.41.0 `loss_fn_input_spans` or `topk_sequence_id`. Unpacks and assembles
+    on the host and moves to ``self.device`` in one copy per tensor so TPU shape bucketing does not
+    compile a kernel per row or span length. Trailing rows past ``real_rows`` (from
+    ``padding_datum()``) are left zero-filled and masked.
     """
     batch_size = len(data)
     num_real = batch_size if real_rows is None else min(real_rows, batch_size)

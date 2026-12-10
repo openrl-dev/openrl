@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from server import proto_codec, sampling_store
 from server.model_metadata import TrainingModelMetadata
@@ -307,6 +308,150 @@ class TestEdgeCasesFix11(unittest.TestCase):
     self.assertEqual(ids[0, 2].tolist(), [3, 4])
     self.assertAlmostEqual(lps[0, 1, 0].item(), -0.2, places=5)
     self.assertEqual(unpack_topk_blob(blob)[2:], (2, 2))
+
+
+class _DeviceOps(TorchDispatchMode):
+  """Records every op that touches a tensor on `device`."""
+
+  def __init__(self, device: str) -> None:
+    super().__init__()
+    self.device = device
+    self.ops: list[str] = []
+
+  def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+    kwargs = kwargs or {}
+    on_device = any(isinstance(a, torch.Tensor) and a.device.type == self.device for a in (*args, *kwargs.values()))
+    out = func(*args, **kwargs)
+    if on_device or (isinstance(out, torch.Tensor) and out.device.type == self.device):
+      self.ops.append(str(func))
+    return out
+
+
+class _TinyCacheLM(torch.nn.Module):
+  def __init__(self, vocab_size: int = 8, hidden_size: int = 6) -> None:
+    super().__init__()
+    self.embed = torch.nn.Embedding(vocab_size, hidden_size)
+    self.lm_head = torch.nn.Linear(hidden_size, vocab_size, bias=False)
+    self._text_cfg = SimpleNamespace(final_logit_softcapping=None, vocab_size=vocab_size)
+    self.config = SimpleNamespace(get_text_config=lambda: self._text_cfg)
+
+  def get_output_embeddings(self) -> torch.nn.Module:
+    return self.lm_head
+
+  def forward(self, input_ids: torch.Tensor, **kwargs) -> SimpleNamespace:
+    return SimpleNamespace(hidden_states=(self.embed(input_ids),))
+
+
+class TestTopKCacheTPUPadding(unittest.TestCase):
+  def _make_blobs(self) -> dict[str, bytes]:
+    rows_a = [[(1, -0.2), (2, -1.0)], [(3, -0.3), (4, -1.1)], [(5, -0.4), (6, -1.2)]]
+    rows_b = [[(2, -0.25), (3, -1.05)], [(4, -0.35), (5, -1.15)]]
+    blob_a = pack_topk_blob(*unpack_topk_b64(pack_topk_rows(rows_a, k=2)))
+    blob_b = pack_topk_blob(*unpack_topk_b64(pack_topk_rows(rows_b, k=2)))
+    return {"req-a:0": blob_a, "req-b:0": blob_b}
+
+  def test_cached_spans_and_seq_id_host_side_two_device_ops(self) -> None:
+    blobs = self._make_blobs()
+    with mock.patch.dict(os.environ, {"OPEN_RL_DEVICE": "cpu"}):
+      worker = BaseTrainerWorker()
+    worker.device = torch.device("meta")
+    worker._topk_blob_loader = lambda ids: {sid: blobs[sid] for sid in ids if sid in blobs}
+
+    # 3 real rows with 5 sampled/prompt spans total + 1 trailing padding_datum().
+    real_data = [
+      Datum(
+        model_input=[1, 2, 3, 4, 5],
+        loss_fn_inputs={"target_tokens": TensorData(data=[2, 3, 4, 5, 6]), "weights": TensorData(data=[0.0, 1.0, 1.0, 1.0, 1.0])},
+        loss_fn_input_spans=[
+          {"type": "prompt_tokens", "sequence_id": "req-a:0", "offset": 0, "length": 1},
+          {"type": "sampled_tokens", "sequence_id": "req-a:0", "offset": 0, "length": 2},
+          {"type": "sampled_tokens", "sequence_id": "req-b:0", "offset": 0, "length": 2},
+        ],
+      ),
+      Datum(
+        model_input=[2, 3, 4],
+        loss_fn_inputs={"target_tokens": TensorData(data=[3, 4, 5]), "weights": TensorData(data=[0.0, 1.0, 1.0])},
+        loss_fn_input_spans=[
+          {"type": "prompt_tokens", "sequence_id": "req-b:0", "offset": 0, "length": 1},
+          {"type": "sampled_tokens", "sequence_id": "req-b:0", "offset": 0, "length": 2},
+        ],
+      ),
+      Datum(
+        model_input=[1, 2, 3, 4],
+        loss_fn_inputs={"target_tokens": TensorData(data=[2, 3, 4, 5]), "weights": TensorData(data=[0.0, 1.0, 1.0, 1.0])},
+        topk_sequence_id="req-a:0",
+      ),
+    ]
+    batch_data = [*real_data, BaseTrainerWorker.padding_datum()]
+    _input_ids, _attention_mask, input_lengths = worker.pad_model_inputs(batch_data)
+    _targets, weights, lengths = worker.pad_targets_and_weights(batch_data, input_lengths)
+    with _DeviceOps("meta") as ops:
+      padded_ids, padded_lps = worker.pad_topk_inputs(batch_data, lengths, weights, real_rows=len(real_data))
+    self.assertEqual(len(ops.ops), 2, ops.ops)
+    self.assertEqual(padded_ids.shape, (4, weights.shape[1], 2))
+    self.assertEqual(padded_lps.shape, (4, weights.shape[1], 2))
+
+  def test_shape_bucketing_cached_spans_and_seq_id_matches_unbucketed(self) -> None:
+    blobs = self._make_blobs()
+    span_data = [
+      Datum(
+        model_input=[1, 2, 3, 4],
+        loss_fn_inputs={
+          "target_tokens": TensorData(data=[2, 3, 4, 5]),
+          "weights": TensorData(data=[0.0, 1.0, 1.0, 1.0]),
+          "logprobs": TensorData(data=[0.0, -0.8, -0.9, -1.0]),
+          "advantages": TensorData(data=[0.0, 0.5, -0.25, 0.75]),
+        },
+        loss_fn_input_spans=[
+          {"type": "prompt_tokens", "sequence_id": "req-a:0", "offset": 0, "length": 1},
+          {"type": "sampled_tokens", "sequence_id": "req-a:0", "offset": 0, "length": 3},
+        ],
+      ),
+      Datum(
+        model_input=[2, 3, 4],
+        loss_fn_inputs={
+          "target_tokens": TensorData(data=[3, 4, 5]),
+          "weights": TensorData(data=[0.0, 1.0, 1.0]),
+          "logprobs": TensorData(data=[0.0, -0.7, -1.1]),
+          "advantages": TensorData(data=[0.0, -0.5, 0.4]),
+        },
+        loss_fn_input_spans=[
+          {"type": "prompt_tokens", "sequence_id": "req-b:0", "offset": 0, "length": 1},
+          {"type": "sampled_tokens", "sequence_id": "req-b:0", "offset": 0, "length": 2},
+        ],
+      ),
+      Datum(
+        model_input=[3, 4, 5, 6],
+        loss_fn_inputs={
+          "target_tokens": TensorData(data=[4, 5, 6, 7]),
+          "weights": TensorData(data=[0.0, 1.0, 1.0, 1.0]),
+          "logprobs": TensorData(data=[0.0, -0.6, -0.8, -1.2]),
+          "advantages": TensorData(data=[0.0, 0.3, 0.2, -0.1]),
+        },
+        topk_sequence_id="req-a:0",
+      ),
+    ]
+
+    torch.manual_seed(0)
+    model = _TinyCacheLM(vocab_size=8, hidden_size=6)
+    with mock.patch.dict(os.environ, {"OPEN_RL_DEVICE": "cpu"}):
+      worker = BaseTrainerWorker()
+    worker._topk_blob_loader = lambda ids: {sid: blobs[sid] for sid in ids if sid in blobs}
+
+    model.zero_grad(set_to_none=True)
+    with mock.patch.object(BaseTrainerWorker, "shape_bucketing_enabled", return_value=False):
+      unbucketed = worker.forward_backward(model, span_data, loss_fn="stable_reinforce", loss_config={"mis_rho_max": 3.0})
+    unbucketed_grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+
+    model.zero_grad(set_to_none=True)
+    with mock.patch.object(BaseTrainerWorker, "shape_bucketing_enabled", return_value=True):
+      bucketed = worker.forward_backward(model, span_data, loss_fn="stable_reinforce", loss_config={"mis_rho_max": 3.0})
+    bucketed_grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+
+    self.assertAlmostEqual(bucketed["metrics"]["loss:sum"], unbucketed["metrics"]["loss:sum"], places=5)
+    self.assertEqual(bucketed_grads.keys(), unbucketed_grads.keys())
+    for name, expected_grad in unbucketed_grads.items():
+      torch.testing.assert_close(bucketed_grads[name], expected_grad, rtol=1e-4, atol=1e-5, msg=name)
 
 
 if __name__ == "__main__":
