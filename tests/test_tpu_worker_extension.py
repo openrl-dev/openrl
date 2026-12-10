@@ -1,11 +1,15 @@
 """The weight-transfer methods mixed into the TPU platform's worker."""
 
 import contextlib
+import importlib.util
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+
+if importlib.util.find_spec("vllm") is None:
+  raise unittest.SkipTest("vllm is not installed")
 
 from server.tpu_weights import FLIPPED_ATTR
 from server.tpu_worker_extension import TPUWeightTransferExtension

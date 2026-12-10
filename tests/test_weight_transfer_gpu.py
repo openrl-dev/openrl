@@ -1,11 +1,15 @@
 """Opt-in GPU smoke test: local tiny Qwen2, no model download or cluster required."""
 
+import importlib.util
 import os
 import tempfile
 import unittest
 from pathlib import Path
 
 import torch
+
+if importlib.util.find_spec("vllm") is None:
+  raise unittest.SkipTest("vllm is not installed")
 
 from tests.test_delta_weight_transfer_engine import write_delta
 

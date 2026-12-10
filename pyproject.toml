@@ -90,6 +90,8 @@ cluster = [
     "timeslice @ git+https://github.com/llm-d-incubation/llm-d-rl-time-slicing.git@v0.1.0#subdirectory=pkg/client/python",
 ]
 dev = [
+    "pytest>=8.0",
+    "pytest-xdist>=3.5",
     "ruff>=0.5.0",
 ]
 
@@ -206,4 +208,17 @@ exclude = [
     "__pycache__",
     "scratch",
     "scratch/**",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+addopts = "-m 'not gpu and not e2e' --ignore=tests/test_piglatin_qwen.py --ignore=tests/test_piglatin_gemma.py"
+markers = [
+    "gpu: tests requiring an NVIDIA GPU and vLLM",
+    "e2e: end-to-end tests against a live OpenRL cluster",
+    "lora: LoRA fine-tuning E2E scenarios",
+    "fft: full fine-tuning E2E scenarios",
+    "multi_tenant: concurrent multi-tenant E2E scenarios",
+    "slow: longer nightly E2E scenarios",
 ]

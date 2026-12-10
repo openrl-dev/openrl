@@ -1,5 +1,6 @@
 """File validation and integration with the installed vLLM weight loader."""
 
+import importlib.util
 import json
 import tempfile
 import unittest
@@ -9,6 +10,9 @@ from unittest.mock import patch
 
 import torch
 from safetensors.torch import save_file
+
+if importlib.util.find_spec("vllm") is None:
+  raise unittest.SkipTest("vllm is not installed")
 
 from server.delta_weight_transfer_engine import DeltaSnapshotWeightTransferEngine, read_sparse_patches, read_weight_metadata
 
