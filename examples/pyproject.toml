@@ -31,7 +31,7 @@ dependencies = [
 # Pinned to the last agent-substrate/env commit before #116 removed rootfs_image=
 # (ai-on-gke/sandboxenv-rl moved to agent-substrate/env).
 substrate = ["ate-env-client @ git+https://github.com/agent-substrate/env@de462e98532dcfb240f6e90328f2ad20e0c6ddb5#subdirectory=clients/python"]
-agent-sandbox = ["k8s-agent-sandbox[async,grpc]==1.0.12"]
+agent-sandbox = ["k8s-agent-sandbox[async,grpc]==1.0.13"]
 test = ["pytest>=8.0", "pytest-xdist>=3.5"]
 
 [project.scripts]
