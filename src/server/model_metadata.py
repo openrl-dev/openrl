@@ -154,9 +154,27 @@ def decode_model_metadata(raw: str | None) -> TrainingModelMetadata | None:
   return TrainingModelMetadata.model_validate(data)
 
 
+MODEL_META_PREFIX = "open_rl:model_meta:"
+
+
 async def get_model_metadata(state: StateStore, model_id: str) -> TrainingModelMetadata | None:
-  return decode_model_metadata(await state.get_value(f"open_rl:model_meta:{model_id}"))
+  return decode_model_metadata(await state.get_value(f"{MODEL_META_PREFIX}{model_id}"))
+
+
+async def list_model_metadata(state: StateStore) -> dict[str, TrainingModelMetadata]:
+  """Every persisted model (training run), keyed by model_id. A record that fails to
+  decode is skipped rather than failing the whole listing."""
+  raw = await state.scan_values(MODEL_META_PREFIX)
+  result: dict[str, TrainingModelMetadata] = {}
+  for key, value in raw.items():
+    model_id = key[len(MODEL_META_PREFIX) :]
+    try:
+      if (meta := decode_model_metadata(value)) is not None:
+        result[model_id] = meta
+    except (ValueError, TypeError):
+      continue
+  return result
 
 
 async def persist_model_metadata(state: StateStore, model_id: str, metadata: TrainingModelMetadata) -> None:
-  await state.set_value(f"open_rl:model_meta:{model_id}", metadata.model_dump_json())
+  await state.set_value(f"{MODEL_META_PREFIX}{model_id}", metadata.model_dump_json())
