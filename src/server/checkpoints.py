@@ -141,19 +141,45 @@ def find_checkpoint(model_id: str, checkpoint_id: str) -> Checkpoint | None:
   return _checkpoint_from_dir(checkpoint_type, checkpoint_id, f"tinker://{model_id}/{checkpoint_id}", state_dir)
 
 
+def _archive_root(state_dir: str) -> str:
+  """The directory a checkpoint's archive should be tarred from.
+
+  LoRA training-weight checkpoints come from PeftModel.save_pretrained(state_path,
+  selected_adapters=[model_id]) (lora_trainer_worker.save_state): since the adapter's name
+  is never PEFT's "default", PEFT writes the adapter into a state_path/<model_id>/ subfolder
+  instead of state_path's root. load_from_state already knows to look there; the archive
+  needs to too, so the extracted directory is a standard PEFT adapter at its root (#291 R7)
+  rather than one subfolder level down. Sampler LoRA snapshots (lora_snapshots.freeze_adapter)
+  already copy from that subfolder, so they're flat already and this is a no-op for them.
+  FFT checkpoints have no adapter_config.json or matching subfolder, so this is also a no-op."""
+  if os.path.exists(os.path.join(state_dir, "adapter_config.json")):
+    return state_dir
+  metadata_path = os.path.join(state_dir, "metadata.json")
+  if os.path.exists(metadata_path):
+    with open(metadata_path) as f:
+      model_id = json.load(f).get("model_id")
+    if model_id:
+      nested = os.path.join(state_dir, model_id)
+      if os.path.exists(os.path.join(nested, "adapter_config.json")):
+        return nested
+  return state_dir
+
+
 def stream_checkpoint_archive(state_dir: str) -> Iterator[bytes]:
-  """Tars state_dir as plain files only (no symlink/hardlink tar entries, regardless of
-  how the files are stored on disk - LoRA snapshots are hardlinked internally), streaming
+  """Tars state_dir (or, for a nested LoRA adapter, its flattened root - see
+  _archive_root) as plain files only (no symlink/hardlink tar entries, regardless of how
+  the files are stored on disk - LoRA snapshots are hardlinked internally), streaming
   through a pipe so a multi-GB FFT checkpoint is never held in memory at once."""
+  root = _archive_root(state_dir)
   read_fd, write_fd = os.pipe()
 
   def _write() -> None:
     try:
       with os.fdopen(write_fd, "wb") as raw, tarfile.open(fileobj=raw, mode="w|") as tar:
-        for path in sorted(Path(state_dir).rglob("*")):
+        for path in sorted(Path(root).rglob("*")):
           if not path.is_file():
             continue
-          info = tarfile.TarInfo(str(path.relative_to(state_dir)))
+          info = tarfile.TarInfo(str(path.relative_to(root)))
           info.size = path.stat().st_size
           info.mtime = int(path.stat().st_mtime)
           info.mode = 0o644

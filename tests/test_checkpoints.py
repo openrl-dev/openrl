@@ -125,6 +125,48 @@ class StreamCheckpointArchiveTest(unittest.TestCase):
           self.assertFalse(member.issym() or member.islnk())
         self.assertEqual(tar.extractfile("nested/weights.bin").read(), b"x" * 50000)
 
+  def test_flattens_a_nested_lora_training_checkpoint_to_the_adapter_root(self) -> None:
+    # lora_trainer_worker.save_state's on-disk shape: PEFT nests a non-"default"
+    # adapter name under its own subfolder instead of state_path's root (#291 R7).
+    with tempfile.TemporaryDirectory() as state_dir:
+      with open(os.path.join(state_dir, "metadata.json"), "w") as f:
+        json.dump({"model_id": "run-a", "base_model": "base"}, f)
+      adapter_dir = os.path.join(state_dir, "run-a")
+      os.makedirs(adapter_dir)
+      with open(os.path.join(adapter_dir, "adapter_config.json"), "w") as f:
+        f.write('{"base_model_name_or_path": "base", "r": 8}')
+      with open(os.path.join(adapter_dir, "adapter_model.safetensors"), "wb") as f:
+        f.write(b"w")
+
+      archive = b"".join(checkpoints.stream_checkpoint_archive(state_dir))
+
+      with tarfile.open(fileobj=io.BytesIO(archive), mode="r") as tar:
+        self.assertEqual(set(tar.getnames()), {"adapter_config.json", "adapter_model.safetensors"})
+
+  def test_leaves_an_already_flat_lora_sampler_snapshot_unchanged(self) -> None:
+    with tempfile.TemporaryDirectory() as state_dir:
+      with open(os.path.join(state_dir, "adapter_config.json"), "w") as f:
+        f.write('{"base_model_name_or_path": "base", "r": 8}')
+      with open(os.path.join(state_dir, "adapter_model.safetensors"), "wb") as f:
+        f.write(b"w")
+
+      archive = b"".join(checkpoints.stream_checkpoint_archive(state_dir))
+
+      with tarfile.open(fileobj=io.BytesIO(archive), mode="r") as tar:
+        self.assertEqual(set(tar.getnames()), {"adapter_config.json", "adapter_model.safetensors"})
+
+  def test_leaves_an_fft_checkpoint_unchanged(self) -> None:
+    with tempfile.TemporaryDirectory() as state_dir:
+      with open(os.path.join(state_dir, "metadata.json"), "w") as f:
+        json.dump({"model_id": "run-b", "base_model": "base"}, f)
+      with open(os.path.join(state_dir, "config.json"), "w") as f:
+        f.write("{}")
+
+      archive = b"".join(checkpoints.stream_checkpoint_archive(state_dir))
+
+      with tarfile.open(fileobj=io.BytesIO(archive), mode="r") as tar:
+        self.assertEqual(set(tar.getnames()), {"metadata.json", "config.json"})
+
 
 if __name__ == "__main__":
   unittest.main()
