@@ -46,8 +46,10 @@ ENV UV_LINK_MODE=copy \
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-install-project --extra tpu-sampler --extra cluster
 
-# Copy source code
-COPY . .
+# Copy only Python source (plus README.md for pyproject.toml metadata) so
+# doc/test/scheduler edits do not bust this layer.
+COPY README.md ./
+COPY src/ ./src/
 
 # Install the project, so vLLM finds the delta-sync plugin's entry point.
 RUN uv sync --frozen --extra tpu-sampler --extra cluster

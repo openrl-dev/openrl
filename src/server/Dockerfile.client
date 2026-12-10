@@ -30,8 +30,13 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-install-project --extra cluster && \
     uv --project examples sync --frozen --no-install-project
 
-# Copy source code
-COPY . .
+# Copy only client-relevant trees (plus README.md for pyproject.toml metadata)
+# so docs/site/scheduler edits do not bust cache.
+COPY README.md ./
+COPY src/ ./src/
+COPY examples/ ./examples/
+COPY tests/ ./tests/
+COPY scripts/ ./scripts/
 
 # Expose source directories via PYTHONPATH instead of modifying .venv after COPY . .
 ENV PYTHONPATH="/app/src:/app/examples:/app:$PYTHONPATH"

@@ -1,0 +1,20 @@
+# syntax=docker/dockerfile:1
+
+# Thin source-only overlay on top of an existing OpenRL image.
+# When pyproject.toml / uv.lock did not change, BuildKit layers only the
+# updated source (~200 KB) on top of BASE_IMAGE without pulling or rebuilding
+# the multi-GB CUDA / PyTorch / vLLM / TorchTPU dependency layers.
+# Note: COPY --link is additive, so branches that delete or rename files under
+# src/ should run a full build rather than overlaying.
+ARG BASE_IMAGE=ghcr.io/openrl-dev/openrl/api-server:latest
+FROM ${BASE_IMAGE} AS src
+
+ARG OPEN_RL_VERSION=dev
+ENV OPEN_RL_VERSION=${OPEN_RL_VERSION}
+
+COPY --link src/ /app/src/
+
+FROM src AS client
+COPY --link examples/ /app/examples/
+COPY --link tests/ /app/tests/
+COPY --link scripts/ /app/scripts/

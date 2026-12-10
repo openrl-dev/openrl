@@ -102,8 +102,10 @@ RUN set -eu; \
         done; \
     done
 
-# Copy source code
-COPY . .
+# Copy only Python source (plus README.md for pyproject.toml metadata) so
+# doc/test/scheduler edits do not bust this layer.
+COPY README.md ./
+COPY src/ ./src/
 
 # Install the project, including the vLLM general plugin entry point used by
 # spawned workers to discover the checkpoint weight-transfer backend.
