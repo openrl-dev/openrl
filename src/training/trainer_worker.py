@@ -266,7 +266,8 @@ class BaseTrainerWorker:
       rows = training_pass.rows
       if rows is None:
         rows = self.bucket_size(len(training_pass.data)) if self.shape_bucketing_enabled() else len(training_pass.data)
-      batch_data = training_pass.data + [self.padding_datum() for _ in range(rows - len(training_pass.data))]
+      real_rows = len(training_pass.data)
+      batch_data = training_pass.data + [self.padding_datum() for _ in range(rows - real_rows)]
 
       input_ids, attention_mask, input_lengths = self.pad_model_inputs(batch_data, training_pass.input_width)
       target_token_ids, weights, lengths = self.pad_targets_and_weights(batch_data, input_lengths, training_pass.target_width)
@@ -276,7 +277,7 @@ class BaseTrainerWorker:
       sampler_topk_logprobs: torch.Tensor | None = None
       trainer_topk_logprobs: torch.Tensor | None = None
       if off_policy_cfg.score_centering:
-        topk_token_ids, sampler_topk_logprobs = self.pad_topk_inputs(batch_data, lengths, weights)
+        topk_token_ids, sampler_topk_logprobs = self.pad_topk_inputs(batch_data, lengths, weights, real_rows=real_rows)
 
       if off_policy_cfg.uses_logit_replay or off_policy_cfg.score_centering:
         target_logprobs, trainer_topk_logprobs = self.compute_target_and_topk_logprobs(
@@ -296,8 +297,9 @@ class BaseTrainerWorker:
           elementwise_loss = losses.cross_entropy_loss(target_logprobs, weights)
         case "stable_reinforce":
           advantages = self.pad_sequences([datum.loss_fn_inputs["advantages"].data for datum in batch_data], lengths, torch.float32, width=width)
-          has_old_lp = all("logprobs" in datum.loss_fn_inputs for datum in batch_data)
-          if not has_old_lp and any("logprobs" in datum.loss_fn_inputs for datum in batch_data):
+          real_data = training_pass.data
+          has_old_lp = bool(real_data) and all("logprobs" in datum.loss_fn_inputs for datum in real_data)
+          if not has_old_lp and any("logprobs" in datum.loss_fn_inputs for datum in real_data):
             raise ValueError("All datums in a stable_reinforce batch must consistently include or omit 'logprobs'")
           old_logprobs = (
             self.pad_sequences([datum.loss_fn_inputs["logprobs"].data for datum in batch_data], lengths, torch.float32, width=width)
@@ -535,13 +537,21 @@ class BaseTrainerWorker:
     data: list[Datum],
     lengths: list[int],
     weights: torch.Tensor,
+    real_rows: int | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return `(topk_token_ids [B, max_len, K], topk_logprobs [B, max_len, K])` for Score Centering."""
+    """Return `(topk_token_ids [B, max_len, K], topk_logprobs [B, max_len, K])` for Score Centering.
+
+    Assembled on the host and moved to ``self.device`` in one copy per tensor so
+    TPU shape bucketing does not compile a kernel per row length. Trailing rows
+    past ``real_rows`` (from ``padding_datum()``) are left zero-filled and masked.
+    """
     batch_size = len(data)
+    num_real = batch_size if real_rows is None else min(real_rows, batch_size)
     max_len = weights.shape[1]
     parsed: list[tuple[torch.Tensor, torch.Tensor, int]] = []
     max_k = 0
-    for row, datum in enumerate(data):
+    for row in range(num_real):
+      datum = data[row]
       ids_td = datum.loss_fn_inputs.get("topk_token_ids")
       lps_td = datum.loss_fn_inputs.get("topk_logprobs")
       if ids_td is None or lps_td is None:
@@ -561,16 +571,18 @@ class BaseTrainerWorker:
         raise ValueError(f"topk tensor element count mismatch for shape [{t_rows}, {k}]")
       if t_rows > length:
         raise ValueError(f"topk_token_ids has {t_rows} rows, exceeding sequence length {length}")
-      ids_t = torch.tensor(ids_td.data, dtype=torch.long, device=self.device).reshape(t_rows, k)
-      lps_t = torch.tensor(lps_td.data, dtype=torch.float32, device=self.device).reshape(t_rows, k)
+      ids_t = torch.tensor(ids_td.data, dtype=torch.long).reshape(t_rows, k)
+      lps_t = torch.tensor(lps_td.data, dtype=torch.float32).reshape(t_rows, k)
       parsed.append((ids_t, lps_t, k))
       max_k = max(max_k, k)
 
-    if max_k == 0:
+    if num_real > 0 and max_k == 0:
       raise ValueError("Score Centering requires top-K width K > 0")
+    if max_k == 0:
+      max_k = 1
 
-    padded_ids = torch.zeros((batch_size, max_len, max_k), dtype=torch.long, device=self.device)
-    padded_lps = torch.full((batch_size, max_len, max_k), -99999.0, dtype=torch.float32, device=self.device)
+    padded_ids = torch.zeros((batch_size, max_len, max_k), dtype=torch.long)
+    padded_lps = torch.full((batch_size, max_len, max_k), -99999.0, dtype=torch.float32)
     for row, (ids_t, lps_t, k) in enumerate(parsed):
       t_rows = ids_t.shape[0]
       if t_rows == 0 or k == 0:
@@ -579,7 +591,7 @@ class BaseTrainerWorker:
       offset = lengths[row] - t_rows if t_rows < lengths[row] else 0
       padded_ids[row, offset : offset + t_rows, :k] = ids_t
       padded_lps[row, offset : offset + t_rows, :k] = lps_t
-    return padded_ids, padded_lps
+    return padded_ids.to(self.device), padded_lps.to(self.device)
 
   def compute_target_logprobs(
     self,

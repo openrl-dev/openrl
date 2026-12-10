@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import math
+import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from training import losses
 from training.trainer_worker import BaseTrainerWorker
@@ -187,6 +190,97 @@ class TestStableReinforceEndToEnd(unittest.TestCase):
 
     with self.assertRaises(ValueError):
       worker.forward_backward(model, [datum], loss_fn="ppo", loss_config={"score_centering": 1})
+
+
+class _DeviceOps(TorchDispatchMode):
+  """Records every op that touches a tensor on `device`."""
+
+  def __init__(self, device: str) -> None:
+    super().__init__()
+    self.device = device
+    self.ops: list[str] = []
+
+  def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+    kwargs = kwargs or {}
+    on_device = any(isinstance(a, torch.Tensor) and a.device.type == self.device for a in (*args, *kwargs.values()))
+    out = func(*args, **kwargs)
+    if on_device or (isinstance(out, torch.Tensor) and out.device.type == self.device):
+      self.ops.append(str(func))
+    return out
+
+
+def _topk_datum(length: int, *, include_logprobs: bool = True, k: int = 2) -> Datum:
+  tokens = [(i % 7) + 1 for i in range(length)]
+  inputs: dict[str, TensorData] = {
+    "target_tokens": TensorData(data=[((t + 1) % 7) + 1 for t in tokens]),
+    "weights": TensorData(data=[0.0] + [1.0] * max(0, length - 1)),
+    "advantages": TensorData(data=[0.0] + [0.5 if i % 2 == 0 else -0.25 for i in range(max(0, length - 1))]),
+    "topk_token_ids": TensorData(data=[(i + j) % 8 for i in range(length) for j in range(k)], shape=[length, k]),
+    "topk_logprobs": TensorData(data=[-0.4 - 0.3 * j for _ in range(length) for j in range(k)], shape=[length, k]),
+  }
+  if include_logprobs:
+    inputs["logprobs"] = TensorData(data=[-0.8] * length)
+  return Datum(model_input=tokens, loss_fn_inputs=inputs)
+
+
+class TestScoreCenteringTPUPadding(unittest.TestCase):
+  def test_pad_topk_inputs_host_side_two_device_ops(self) -> None:
+    with patch.dict(os.environ, {"OPEN_RL_DEVICE": "cpu"}):
+      worker = BaseTrainerWorker()
+    worker.device = torch.device("meta")
+    real_data = [_topk_datum(5), _topk_datum(3), _topk_datum(7)]
+    batch_data = [*real_data, BaseTrainerWorker.padding_datum()]
+    _input_ids, _attention_mask, input_lengths = worker.pad_model_inputs(batch_data)
+    _targets, weights, lengths = worker.pad_targets_and_weights(batch_data, input_lengths)
+    with _DeviceOps("meta") as ops:
+      padded_ids, padded_lps = worker.pad_topk_inputs(batch_data, lengths, weights, real_rows=len(real_data))
+    self.assertEqual(len(ops.ops), 2, ops.ops)
+    self.assertEqual(padded_ids.shape, (4, weights.shape[1], 2))
+    self.assertEqual(padded_lps.shape, (4, weights.shape[1], 2))
+
+  def test_shape_bucketing_non_power_of_two_batch_matches_unbucketed(self) -> None:
+    cases = [
+      ("stable_reinforce", {"mis_rho_max": 3.0, "kl_coeff": 0.01}, True),
+      ("stable_reinforce", {"score_centering": 1}, False),
+      ("stable_reinforce", {"score_centering": 0}, False),
+      ("importance_sampling", {"score_centering": 1, "mis_rho_max": 3.0}, True),
+    ]
+    for loss_fn, loss_config, include_logprobs in cases:
+      with self.subTest(loss_fn=loss_fn, loss_config=loss_config, include_logprobs=include_logprobs):
+        torch.manual_seed(0)
+        model = _TinyLM(vocab_size=8, hidden_size=6)
+        with patch.dict(os.environ, {"OPEN_RL_DEVICE": "cpu"}):
+          worker = BaseTrainerWorker()
+        # 3 datums => padded to 4 rows x 64 positions under TPU shape bucketing.
+        data = [
+          _topk_datum(3, include_logprobs=include_logprobs),
+          _topk_datum(5, include_logprobs=include_logprobs),
+          _topk_datum(4, include_logprobs=include_logprobs),
+        ]
+
+        model.zero_grad(set_to_none=True)
+        with patch.object(BaseTrainerWorker, "shape_bucketing_enabled", return_value=False):
+          unbucketed = worker.forward_backward(model, data, loss_fn=loss_fn, loss_config=loss_config)
+        unbucketed_grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+
+        model.zero_grad(set_to_none=True)
+        with patch.object(BaseTrainerWorker, "shape_bucketing_enabled", return_value=True):
+          bucketed = worker.forward_backward(model, data, loss_fn=loss_fn, loss_config=loss_config)
+        bucketed_grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+
+        self.assertAlmostEqual(bucketed["metrics"]["loss:sum"], unbucketed["metrics"]["loss:sum"], places=5)
+        self.assertEqual(bucketed_grads.keys(), unbucketed_grads.keys())
+        for name, expected_grad in unbucketed_grads.items():
+          torch.testing.assert_close(bucketed_grads[name], expected_grad, rtol=1e-4, atol=1e-5, msg=name)
+
+  def test_stable_reinforce_still_rejects_mixed_real_logprobs_under_bucketing(self) -> None:
+    torch.manual_seed(0)
+    model = _TinyLM(vocab_size=8, hidden_size=6)
+    with patch.dict(os.environ, {"OPEN_RL_DEVICE": "cpu"}):
+      worker = BaseTrainerWorker()
+    data = [_topk_datum(3, include_logprobs=True), _topk_datum(4, include_logprobs=False), _topk_datum(5, include_logprobs=False)]
+    with patch.object(BaseTrainerWorker, "shape_bucketing_enabled", return_value=True), self.assertRaises(ValueError):
+      worker.forward_backward(model, data, loss_fn="stable_reinforce", loss_config={"score_centering": 0})
 
 
 if __name__ == "__main__":
