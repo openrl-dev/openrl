@@ -1,6 +1,8 @@
 import asyncio
+import io
 import json
 import os
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -947,6 +949,51 @@ class CheckpointListingTest(ApiServerTest):
 
     self.assertEqual({c["tinker_path"] for c in resp["checkpoints"]}, {"tinker://model-d/weights/final", "tinker://model-e/weights/final"})
     self.assertEqual(resp["cursor"]["total_count"], 2)
+
+
+class CheckpointArchiveTest(ApiServerTest):
+  def setUp(self) -> None:
+    super().setUp()
+    self.tmp_dir = self.enterContext(tempfile.TemporaryDirectory())
+    self.enterContext(patch.object(checkpoints, "TMP_DIR", self.tmp_dir))
+
+  def write_training_weights(self, model_id: str, name: str, base_model: str, payload: bytes = b"weights") -> None:
+    state_dir = os.path.join(self.tmp_dir, "checkpoints", model_id, "weights", name)
+    os.makedirs(state_dir, exist_ok=True)
+    with open(os.path.join(state_dir, "metadata.json"), "w") as f:
+      json.dump({"base_model": base_model}, f)
+    with open(os.path.join(state_dir, "weights.bin"), "wb") as f:
+      f.write(payload)
+
+  def test_archive_url_404s_for_unknown_checkpoint(self) -> None:
+    resp = self.get("training_runs/model-x/checkpoints/weights/missing/archive")
+
+    self.assertEqual(resp.status_code, 404)
+
+  def test_archive_url_redirects_to_a_working_download_link(self) -> None:
+    self.write_training_weights("model-x", "final", "base-x")
+
+    redirect = self.client.get("/api/v1/training_runs/model-x/checkpoints/weights/final/archive", follow_redirects=False)
+
+    self.assertEqual(redirect.status_code, 302)
+    download = self.client.get(redirect.headers["location"])
+    self.assertEqual(download.status_code, 200)
+    with tarfile.open(fileobj=io.BytesIO(download.content), mode="r") as tar:
+      self.assertEqual(tar.extractfile("weights.bin").read(), b"weights")
+
+  def test_download_endpoint_works_standalone_without_following_a_redirect(self) -> None:
+    self.write_training_weights("model-y", "final", "base-y")
+
+    resp = self.get("training_runs/model-y/checkpoints/weights/final/archive/download")
+
+    self.assertEqual(resp.status_code, 200)
+    with tarfile.open(fileobj=io.BytesIO(resp.content), mode="r") as tar:
+      self.assertEqual(tar.extractfile("weights.bin").read(), b"weights")
+
+  def test_download_404s_for_unknown_checkpoint(self) -> None:
+    resp = self.get("training_runs/model-z/checkpoints/weights/missing/archive/download")
+
+    self.assertEqual(resp.status_code, 404)
 
 
 if __name__ == "__main__":

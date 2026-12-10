@@ -1,6 +1,8 @@
 import asyncio
+import io
 import json
 import os
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -88,6 +90,40 @@ class CheckpointDiscoveryTest(unittest.TestCase):
     result = asyncio.run(checkpoints.list_checkpoints_for_model(self.state, "model-other"))
 
     self.assertEqual(result, [])
+
+  def test_checkpoint_dir_resolves_each_layout_and_rejects_unknown(self) -> None:
+    self.write_training_weights("model-f", "final", "base")
+    self.write_fft_sampler("model-f", "sampler-1", "base")
+    asyncio.run(self.write_lora_sampler("model-f", "lora-1", "base"))
+
+    self.assertTrue(checkpoints.checkpoint_dir("model-f", "weights/final").endswith("weights/final"))
+    self.assertTrue(checkpoints.checkpoint_dir("model-f", "sampler_weights/sampler-1").endswith("sampler_weights/sampler-1"))
+    self.assertIsNotNone(checkpoints.checkpoint_dir("model-f", "sampler_weights/lora-1"))
+    self.assertIsNone(checkpoints.checkpoint_dir("model-f", "weights/missing"))
+    self.assertIsNone(checkpoints.checkpoint_dir("model-f", "not-a-real-segment"))
+
+
+class StreamCheckpointArchiveTest(unittest.TestCase):
+  def test_tar_contains_only_plain_files_no_symlinks_or_hardlinks(self) -> None:
+    with tempfile.TemporaryDirectory() as state_dir:
+      os.makedirs(os.path.join(state_dir, "nested"))
+      with open(os.path.join(state_dir, "metadata.json"), "w") as f:
+        f.write('{"base_model": "base"}')
+      with open(os.path.join(state_dir, "nested", "weights.bin"), "wb") as f:
+        f.write(b"x" * 50000)
+      # A hardlinked file, the way LoRA snapshots are stored on disk - the tar
+      # entries must still come out as plain files, not tar hardlink records.
+      os.link(os.path.join(state_dir, "metadata.json"), os.path.join(state_dir, "metadata-link.json"))
+
+      archive = b"".join(checkpoints.stream_checkpoint_archive(state_dir))
+
+      with tarfile.open(fileobj=io.BytesIO(archive), mode="r") as tar:
+        members = {m.name: m for m in tar.getmembers()}
+        self.assertEqual(set(members), {"metadata.json", "metadata-link.json", "nested/weights.bin"})
+        for member in members.values():
+          self.assertTrue(member.isfile())
+          self.assertFalse(member.issym() or member.islnk())
+        self.assertEqual(tar.extractfile("nested/weights.bin").read(), b"x" * 50000)
 
 
 if __name__ == "__main__":

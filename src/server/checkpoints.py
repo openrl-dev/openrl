@@ -3,6 +3,9 @@ tinker checkpoint list / checkpoint info commands (#291)."""
 
 import json
 import os
+import tarfile
+import threading
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -111,22 +114,59 @@ async def list_checkpoints_for_model(state: StateStore, model_id: str) -> list[C
   return checkpoints
 
 
-def find_checkpoint(model_id: str, checkpoint_id: str) -> Checkpoint | None:
-  """A single checkpoint by its tinker checkpoint_id (e.g. "weights/final" or
-  "sampler_weights/final"), without needing the LoRA sampler name index: the
+def checkpoint_dir(model_id: str, checkpoint_id: str) -> str | None:
+  """A checkpoint's on-disk directory by its tinker checkpoint_id (e.g. "weights/final"
+  or "sampler_weights/final"), without needing the LoRA sampler name index: the
   snapshot hash is derivable once the caller already names the exact checkpoint."""
   segment, _, name = checkpoint_id.partition("/")
   if not name:
     return None
   if segment == "weights":
-    return _checkpoint_from_dir(
-      "training", checkpoint_id, f"tinker://{model_id}/weights/{name}", os.path.join(TMP_DIR, "checkpoints", model_id, "weights", name)
-    )
+    path = os.path.join(TMP_DIR, "checkpoints", model_id, "weights", name)
+    return path if os.path.isdir(path) else None
   if segment == "sampler_weights":
-    tinker_path = f"tinker://{model_id}/sampler_weights/{name}"
     fft_dir = os.path.join(TMP_DIR, "sampler_full", model_id, "sampler_weights", name)
-    cp = _checkpoint_from_dir("sampler", checkpoint_id, tinker_path, fft_dir)
-    if cp is not None:
-      return cp
-    return _checkpoint_from_dir("sampler", checkpoint_id, tinker_path, str(snapshot_root() / snapshot_name(tinker_path)))
+    if os.path.isdir(fft_dir):
+      return fft_dir
+    lora_dir = str(snapshot_root() / snapshot_name(f"tinker://{model_id}/sampler_weights/{name}"))
+    return lora_dir if os.path.isdir(lora_dir) else None
   return None
+
+
+def find_checkpoint(model_id: str, checkpoint_id: str) -> Checkpoint | None:
+  state_dir = checkpoint_dir(model_id, checkpoint_id)
+  if state_dir is None:
+    return None
+  checkpoint_type: CheckpointType = "training" if checkpoint_id.startswith("weights/") else "sampler"
+  return _checkpoint_from_dir(checkpoint_type, checkpoint_id, f"tinker://{model_id}/{checkpoint_id}", state_dir)
+
+
+def stream_checkpoint_archive(state_dir: str) -> Iterator[bytes]:
+  """Tars state_dir as plain files only (no symlink/hardlink tar entries, regardless of
+  how the files are stored on disk - LoRA snapshots are hardlinked internally), streaming
+  through a pipe so a multi-GB FFT checkpoint is never held in memory at once."""
+  read_fd, write_fd = os.pipe()
+
+  def _write() -> None:
+    try:
+      with os.fdopen(write_fd, "wb") as raw, tarfile.open(fileobj=raw, mode="w|") as tar:
+        for path in sorted(Path(state_dir).rglob("*")):
+          if not path.is_file():
+            continue
+          info = tarfile.TarInfo(str(path.relative_to(state_dir)))
+          info.size = path.stat().st_size
+          info.mtime = int(path.stat().st_mtime)
+          info.mode = 0o644
+          with open(path, "rb") as f:
+            tar.addfile(info, f)
+    except BrokenPipeError:
+      pass
+
+  thread = threading.Thread(target=_write, daemon=True)
+  thread.start()
+  try:
+    with os.fdopen(read_fd, "rb") as reader:
+      while chunk := reader.read(1 << 16):
+        yield chunk
+  finally:
+    thread.join()

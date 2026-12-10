@@ -18,7 +18,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.utils import is_body_allowed_for_status_code
 from opentelemetry import propagate, trace
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
@@ -30,7 +30,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from server import openrl_status, proto_codec
 from server import telemetry as run_records
 from server.accelerators import Accelerator, check_supported, parse_accelerator
-from server.checkpoints import Checkpoint, list_checkpoints_for_model
+from server.checkpoints import Checkpoint, checkpoint_dir, list_checkpoints_for_model, stream_checkpoint_archive
 from server.lora_snapshots import snapshot_name, snapshot_root
 from server.model_metadata import (
   TrainingModelMetadata,
@@ -1341,6 +1341,27 @@ async def list_user_checkpoints(limit: int = 100, offset: int = 0) -> Checkpoint
   all_checkpoints.sort(key=lambda c: c.time, reverse=True)
   page = all_checkpoints[offset : offset + limit]
   return CheckpointsListResponse(checkpoints=page, cursor=Cursor(offset=offset, limit=limit, total_count=len(all_checkpoints)))
+
+
+@app.get("/api/v1/training_runs/{training_run_id}/checkpoints/{checkpoint_id:path}/archive")
+async def get_checkpoint_archive_url(training_run_id: str, checkpoint_id: str, request: Request) -> Response:
+  """RestClient.get_checkpoint_archive_url(). The SDK accepts either a 302 redirect to the
+  archive or 200 JSON {"url", "expires"}; a 302 to our own unauthenticated download route
+  is enough since OpenRL has no auth and no separate blob storage to sign a URL for."""
+  if checkpoint_dir(training_run_id, checkpoint_id) is None:
+    raise HTTPException(status_code=404, detail=f"No checkpoint {checkpoint_id} for training run {training_run_id}")
+  location = str(request.url_for("download_checkpoint_archive", training_run_id=training_run_id, checkpoint_id=checkpoint_id))
+  return Response(status_code=302, headers={"Location": location})
+
+
+@app.get("/api/v1/training_runs/{training_run_id}/checkpoints/{checkpoint_id:path}/archive/download")
+async def download_checkpoint_archive(training_run_id: str, checkpoint_id: str) -> StreamingResponse:
+  """The target of get_checkpoint_archive_url's redirect. tinker fetches this with a plain
+  GET and no auth headers, so it must work standalone, not just via the redirect above."""
+  state_dir = checkpoint_dir(training_run_id, checkpoint_id)
+  if state_dir is None:
+    raise HTTPException(status_code=404, detail=f"No checkpoint {checkpoint_id} for training run {training_run_id}")
+  return StreamingResponse(stream_checkpoint_archive(state_dir), media_type="application/x-tar")
 
 
 @app.post("/api/v1/retrieve_future")
