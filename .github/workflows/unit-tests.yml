@@ -1,0 +1,52 @@
+name: Python unit tests
+
+on:
+  pull_request:
+    paths-ignore:
+      - "site/**"
+      - "decks/**"
+      - "docs/**"
+      - "runs/**"
+      - "**/*.md"
+      - ".github/workflows/site.yml"
+  push:
+    branches: [main]
+    paths-ignore:
+      - "site/**"
+      - "decks/**"
+      - "docs/**"
+      - "runs/**"
+      - "**/*.md"
+      - ".github/workflows/site.yml"
+
+concurrency:
+  group: unit-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          enable-cache: true
+      - run: uv python install 3.12
+      - run: uv sync --frozen --exact --extra cpu --extra cluster --extra dev
+      - run: uv run --no-sync pytest
+        env:
+          OPEN_RL_TEST_REDIS_URL: redis://127.0.0.1:6379
