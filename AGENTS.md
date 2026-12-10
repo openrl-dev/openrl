@@ -49,11 +49,12 @@ export PATH=$PATH:$HOME/.local/bin && make fmt
 *Note: Keep `import ...` statements at the module top-level where possible and verify lines stay within the 150-character limit to ensure CI checks pass under `ruff check`.*
 
 ### Running the Standard Unit Test Suite
-To run the standard unit test suite:
+To run the fast CPU unit test suite directly with `uv` and `pytest` (or via `make test`, which runs the same command):
 ```bash
-make test
+uv run --frozen --extra cpu --extra cluster --extra dev pytest
 ```
-*Note: This command runs package discovery inside the client/examples environment. Because the Makefile targets run `uv` under the hood, you must ensure that `uv` is in your `PATH` (typically installed at `~/.local/bin`). For example, prepend `export PATH=$PATH:$HOME/.local/bin` to your command.*
+Pass `-k <pattern>` or a file path to target a single test file (for example, `uv run --frozen --extra cpu --extra cluster --extra dev pytest tests/test_commands.py`).
+*Note: Ensure `uv` is in your `PATH` (typically `~/.local/bin`, e.g. `export PATH=$PATH:$HOME/.local/bin`).*
 
 ---
 

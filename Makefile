@@ -19,11 +19,9 @@ HOST           ?= 127.0.0.1
 PORT           ?= 23500
 # The fully qualified base URL used by local CLI tools and clients
 BASE_URL       ?= http://$(HOST):$(PORT)
-UNIT_TESTS ?= tests.test_session_lifecycle tests.test_proto_codec tests.test_forward_only tests.test_fft_batch_failure tests.test_api_server_paths tests.test_accel_timeslicer tests.test_trainer_optimizer_correctness tests.test_trainer_logprob_chunks tests.test_worker_manager tests.test_scheduler_worker_manager tests.test_estimator tests.test_redis_store tests.test_cluster_eval_script tests.test_perf_compare_script tests.test_delta_weight_sync tests.test_diffing_backends tests.test_sampler_weight_rotation tests.test_sampler_batch_limits tests.test_commands tests.test_weight_sync_config tests.test_exclusive_trainer tests.test_delete_model tests.test_automodel_worker tests.test_worker_thread_device tests.test_trainer_data_parallel tests.test_openrl_status tests.test_skill_docs tests.test_trainer_ready tests.test_sampling_store tests.test_lora_snapshots tests.test_prefetch tests.test_pool_accept tests.test_sampling_dispatcher tests.test_vllm_sampler tests.test_vllm_options tests.test_observability tests.test_accelerators tests.test_trainer_shape_bucketing tests.test_trainer_padding tests.test_device tests.test_tpu_weights tests.test_training_e2e_script tests.test_sampler_engine_kwargs tests.test_lora_runtime_slots tests.test_telemetry
 # Only forward BASE_URL to e2e when the user supplied it. The Makefile default
 # is for local CLI usage; e2e should start its own backend by default.
 TRAINING_TEST_BASE_URL ?= $(if $(filter environment command line,$(origin BASE_URL)),$(BASE_URL),)
-UNIT_TESTS += tests.test_observability_kubernetes tests.test_summaries tests.test_turn_drain tests.test_trainer_pass_plan tests.test_tpu_launch tests.test_torchtitan_fft_worker
 TRAINING_TEST_EXTRA ?= gpu
 TRAINING_TEST_ARGS ?=
 PIGLATIN_TEST_PYTHONPATH ?= examples/sft/pig-latin
@@ -97,7 +95,7 @@ test:
 	@mode="$(TEST_MODE)"; \
 	scenario="$(TEST_SCENARIO)"; \
 	if [ -z "$$mode" ] || [ "$$mode" = "unit" ]; then \
-	  uv run --frozen --exact --extra cpu --extra cluster python -m unittest $(UNIT_TESTS); \
+	  uv run --frozen --exact --extra cpu --extra cluster --extra dev pytest; \
 	elif [ "$$mode" = "e2e" ]; then \
 	  if [ -z "$$scenario" ]; then \
 	    echo "Missing e2e scenario. Expected tiny-lora, tiny-fft, tiny-rl, lora-textsql, lora-gsm8k-rl, fft-gsm8k, fft-gsm8k-x2, fft-textsql-rl, or fft-textsql-rl-x2."; \
@@ -116,7 +114,7 @@ test:
 
 .PHONY: test-weight-transfer
 test-weight-transfer:
-	uv run --frozen --extra vllm --extra gpu --extra cluster python -m unittest tests.test_delta_weight_transfer_engine tests.test_delta_weight_sync tests.test_weight_sync_config tests.test_weight_transfer_gpu tests.test_tpu_worker_extension
+	uv run --frozen --extra vllm --extra gpu --extra cluster --extra dev pytest -o addopts= tests/test_delta_weight_transfer_engine.py tests/test_delta_weight_sync.py tests/test_weight_sync_config.py tests/test_weight_transfer_gpu.py tests/test_tpu_worker_extension.py
 
 lint:
 	uv run --extra dev ruff check .
