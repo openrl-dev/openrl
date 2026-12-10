@@ -18,7 +18,7 @@ from opentelemetry import propagate, trace
 
 from accel_timeslicer.time_slicer import TimeSlicerClient, time_slicer_client_from_env, time_slicing_enabled, workload_from_env
 from accel_timeslicer.workload import TRAINER_CLAIM, local_workload_name
-from server.lora_snapshots import freeze_adapter
+from server.lora_snapshots import freeze_adapter, lora_sampler_names_key
 from server.model_metadata import get_model_metadata
 from server.sampling_store import SamplingStore
 from server.store import RedisStore, RequestStore, StateStore, get_state_store, get_store
@@ -423,6 +423,12 @@ class TrainingRequestsProcessor:
         elif self.sampling is not None and is_primary() and ref:
           # A sampler serves a LoRA save by its reference, so the adapter is frozen under that name.
           await asyncio.to_thread(freeze_adapter, command.model_id, self.worker.base_model_name, command.path, command.sampling_session_id)
+          if command.path:
+            # The frozen snapshot's directory name is a hash of the ref, so the only way to
+            # list a model's named LoRA sampler checkpoints later is to remember the ref here.
+            if self.state is None:
+              self.state = get_state_store()
+            await self.state.add_to_set(lora_sampler_names_key(command.model_id), command.path)
         return {"path": command.path, "sampling_session_id": command.sampling_session_id, "type": "sampler_weights_saved", **self.save_metrics()}
       case commands.DeleteModel():
         await asyncio.to_thread(self.worker.delete_model, command.model_id)

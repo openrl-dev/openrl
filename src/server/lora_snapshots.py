@@ -19,6 +19,13 @@ def snapshot_name(ref: str) -> str:
   return hashlib.sha256(ref.encode()).hexdigest()
 
 
+def lora_sampler_names_key(model_id: str) -> str:
+  """StateStore set of a model's named (tinker:// path) LoRA sampler snapshots.
+  snapshot_name()'s hash loses the ref, so listing a model's checkpoints later
+  needs this recorded at save time."""
+  return f"open_rl:lora_sampler_names:{model_id}"
+
+
 def same_files(a: Path, b: Path) -> bool:
   names = sorted(p.relative_to(a) for p in a.rglob("*") if p.is_file())
   return names == sorted(p.relative_to(b) for p in b.rglob("*") if p.is_file()) and all(filecmp.cmp(a / n, b / n, shallow=False) for n in names)

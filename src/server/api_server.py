@@ -30,6 +30,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from server import openrl_status, proto_codec
 from server import telemetry as run_records
 from server.accelerators import Accelerator, check_supported, parse_accelerator
+from server.checkpoints import Checkpoint, list_checkpoints_for_model
 from server.lora_snapshots import snapshot_name, snapshot_root
 from server.model_metadata import (
   TrainingModelMetadata,
@@ -456,8 +457,7 @@ class Cursor(BaseModel):
 
 
 class TrainingRun(BaseModel):
-  """tinker.types.TrainingRun. last_checkpoint / last_sampler_checkpoint are left
-  None here; populating them needs checkpoint discovery, added separately."""
+  """tinker.types.TrainingRun."""
 
   training_run_id: str
   base_model: str
@@ -466,8 +466,8 @@ class TrainingRun(BaseModel):
   corrupted: bool = False
   lora_rank: int | None = None
   last_request_time: datetime
-  last_checkpoint: None = None
-  last_sampler_checkpoint: None = None
+  last_checkpoint: Checkpoint | None = None
+  last_sampler_checkpoint: Checkpoint | None = None
   user_metadata: dict[str, str] | None = None
 
 
@@ -476,6 +476,13 @@ class TrainingRunsResponse(BaseModel):
 
   training_runs: list[TrainingRun]
   cursor: Cursor
+
+
+class CheckpointsListResponse(BaseModel):
+  """tinker.types.CheckpointsListResponse."""
+
+  checkpoints: list[Checkpoint]
+  cursor: Cursor | None = None
 
 
 class CreateSamplingSessionRequest(BaseModel):
@@ -1281,13 +1288,18 @@ async def get_info(req: GetInfoRequest):
   return result
 
 
-def _training_run(model_id: str, meta: TrainingModelMetadata) -> TrainingRun:
+async def _training_run(model_id: str, meta: TrainingModelMetadata) -> TrainingRun:
+  checkpoints = await list_checkpoints_for_model(state, model_id)
+  last_training = next((c for c in checkpoints if c.checkpoint_type == "training"), None)
+  last_sampler = next((c for c in checkpoints if c.checkpoint_type == "sampler"), None)
   return TrainingRun(
     training_run_id=model_id,
     base_model=meta.base_model,
     is_lora=meta.fine_tuning_type == "lora",
     lora_rank=meta.lora_config.rank if meta.fine_tuning_type == "lora" else None,
     last_request_time=datetime.fromtimestamp(meta.created_at, tz=UTC),
+    last_checkpoint=last_training,
+    last_sampler_checkpoint=last_sampler,
   )
 
 
@@ -1295,8 +1307,9 @@ def _training_run(model_id: str, meta: TrainingModelMetadata) -> TrainingRun:
 async def list_training_runs(limit: int = 20, offset: int = 0) -> TrainingRunsResponse:
   """RestClient.list_training_runs(). access_scope and project_id are accepted by the
   SDK but unused here: OpenRL has no auth or projects yet, so every run is visible."""
-  all_runs = [_training_run(model_id, meta) for model_id, meta in (await list_model_metadata(state)).items()]
-  all_runs.sort(key=lambda r: r.last_request_time, reverse=True)
+  by_model = await list_model_metadata(state)
+  all_runs = await asyncio.gather(*(_training_run(model_id, meta) for model_id, meta in by_model.items()))
+  all_runs = sorted(all_runs, key=lambda r: r.last_request_time, reverse=True)
   page = all_runs[offset : offset + limit]
   return TrainingRunsResponse(training_runs=page, cursor=Cursor(offset=offset, limit=limit, total_count=len(all_runs)))
 
@@ -1307,7 +1320,27 @@ async def get_training_run(training_run_id: str) -> TrainingRun:
   meta = await get_model_metadata(state, training_run_id)
   if meta is None:
     raise HTTPException(status_code=404, detail=f"No training run {training_run_id}")
-  return _training_run(training_run_id, meta)
+  return await _training_run(training_run_id, meta)
+
+
+@app.get("/api/v1/training_runs/{training_run_id}/checkpoints")
+async def list_run_checkpoints(training_run_id: str) -> CheckpointsListResponse:
+  """RestClient.list_checkpoints() / client.weights.list()."""
+  if await get_model_metadata(state, training_run_id) is None:
+    raise HTTPException(status_code=404, detail=f"No training run {training_run_id}")
+  return CheckpointsListResponse(checkpoints=await list_checkpoints_for_model(state, training_run_id))
+
+
+@app.get("/api/v1/checkpoints")
+async def list_user_checkpoints(limit: int = 100, offset: int = 0) -> CheckpointsListResponse:
+  """RestClient.list_user_checkpoints(). Every checkpoint across every run: OpenRL has
+  no auth, so "the current user's checkpoints" is everyone's."""
+  all_checkpoints: list[Checkpoint] = []
+  for model_id in await list_model_metadata(state):
+    all_checkpoints += await list_checkpoints_for_model(state, model_id)
+  all_checkpoints.sort(key=lambda c: c.time, reverse=True)
+  page = all_checkpoints[offset : offset + limit]
+  return CheckpointsListResponse(checkpoints=page, cursor=Cursor(offset=offset, limit=limit, total_count=len(all_checkpoints)))
 
 
 @app.post("/api/v1/retrieve_future")
