@@ -19,23 +19,11 @@ HOST           ?= 127.0.0.1
 PORT           ?= 23500
 # The fully qualified base URL used by local CLI tools and clients
 BASE_URL       ?= http://$(HOST):$(PORT)
-# Only forward BASE_URL to e2e when the user supplied it. The Makefile default
-# is for local CLI usage; e2e should start its own backend by default.
-TRAINING_TEST_BASE_URL ?= $(if $(filter environment command line,$(origin BASE_URL)),$(BASE_URL),)
-TRAINING_TEST_EXTRA ?= gpu
-TRAINING_TEST_ARGS ?=
 PIGLATIN_TEST_PYTHONPATH ?= examples/sft/pig-latin
 EVAL_MODEL_PATH ?=
 EVAL_EXAMPLES ?= 100
 EVAL_DATA_PATH ?=
 EVAL_NAMESPACE ?=
-E2E_SCENARIO ?=
-E2E_ARGS ?=
-E2E_NAMESPACE ?=
-# The client image cluster-e2e runs. Overridden by kind-e2e to the
-# cluster-local registry; the pull policy is left to the manifest by default.
-E2E_IMAGE ?= $(IMAGE_REPO)/client:latest
-E2E_IMAGE_PULL_POLICY ?=
 
 # CUDA_VISIBLE_DEVICES can be provided either as an environment variable or as a
 # Make variable, and is inherited by the backend/eval subprocesses.
@@ -46,13 +34,9 @@ endif
 help:
 	@echo "make server                              # one process on CPU: $(BASE_MODEL), port $(PORT)"
 	@echo "REDIS_URL=redis://127.0.0.1:6379/0 make server  # trainer and vLLM sampler workers on GPUs (needs redis-server)"
-	@echo "make test                               # fast unit tests"
-	@echo "make test e2e tiny-lora|tiny-fft|tiny-rl|lora-textsql|fft-gsm8k|fft-gsm8k-x2|fft-textsql-rl|fft-textsql-rl-x2  # tiny-* = fast overfit smoke tests"
-	@echo "make test e2e tiny-lora BASE_URL=http://host:23500"
-	@echo "CUDA_VISIBLE_DEVICES=0 make test e2e tiny-fft"
-	@echo "make test e2e tiny-fft TRAINING_TEST_ARGS='steps=20'"
-	@echo "make test e2e fft-gsm8k TRAINING_TEST_ARGS='steps=10 eval_examples=8 extra=\"batch=2\"'"
+	@echo "make test                               # fast CPU unit tests (uv run pytest)"
 	@echo "make test piglatin                      # pig-latin example end-to-end tests"
+	@echo "./tests/e2e/run.sh test --suite gpu     # cluster E2E tests (see ./tests/e2e/run.sh --help)"
 	@echo "make cluster-eval EVAL_MODEL_PATH=/mnt/shared/open-rl/checkpoints/...  # one-off vLLM eval job on the cluster"
 	@echo "make lint | fmt"
 	@echo "make render OVERLAY=k8s/deploy/lora VERSION=v0.0.1  # pinned manifests to stdout"
@@ -97,14 +81,7 @@ test:
 	if [ -z "$$mode" ] || [ "$$mode" = "unit" ]; then \
 	  uv run --frozen --exact --extra cpu --extra cluster --extra dev pytest; \
 	elif [ "$$mode" = "e2e" ]; then \
-	  if [ -z "$$scenario" ]; then \
-	    echo "Missing e2e scenario. Expected tiny-lora, tiny-fft, tiny-rl, lora-textsql, lora-gsm8k-rl, fft-gsm8k, fft-gsm8k-x2, fft-textsql-rl, or fft-textsql-rl-x2."; \
-	    exit 2; \
-	  fi; \
-	  set -- "scenario=$$scenario" "uv_extra=$(TRAINING_TEST_EXTRA)"; \
-	  if [ -n "$(TRAINING_TEST_BASE_URL)" ]; then set -- "$$@" "base_url=$(TRAINING_TEST_BASE_URL)"; fi; \
-	  kubectl delete pods -l accel-timeslicer=true --force --grace-period=0 2>/dev/null || true; \
-	  uv run --extra "$(TRAINING_TEST_EXTRA)" python scripts/run_training_e2e.py "$$@" $(TRAINING_TEST_ARGS); \
+	  ./tests/e2e/run.sh test --suite "$${scenario:-gpu}"; \
 	elif [ "$$mode" = "piglatin" ]; then \
 	  PYTHONPATH="$(PIGLATIN_TEST_PYTHONPATH)" uv --project examples run python -m unittest tests.test_piglatin_qwen tests.test_piglatin_gemma; \
 	else \
@@ -248,14 +225,8 @@ kind-deploy:
 kind-client:
 	./dev/kind/load-images.sh client
 
-# The same target as cluster-e2e, pointed at the cluster-local registry. Always
-# is deliberate: :kind-dev is republished on every iteration, so IfNotPresent
-# would run whatever the kubelet cached last time. The registry sits on the kind
-# docker network, so the pull is local.
 kind-e2e:
-	@$(MAKE) --no-print-directory cluster-e2e \
-	  E2E_IMAGE=localhost:5001/open-rl-client:kind-dev \
-	  E2E_IMAGE_PULL_POLICY=Always
+	./tests/e2e/run.sh test --namespace openrl-system --suite gpu
 
 kind-status:
 	kubectl get pods,resourceclaims,resourceslices
@@ -292,20 +263,6 @@ cluster-eval:
 	if [ -n "$(EVAL_DATA_PATH)" ]; then set -- "$$@" --data-path "$(EVAL_DATA_PATH)"; fi; \
 	if [ -n "$(EVAL_NAMESPACE)" ]; then set -- "$$@" --namespace "$(EVAL_NAMESPACE)"; fi; \
 	python3 scripts/run_cluster_eval.py "$$@"
-
-# One-off E2E training/RL client job on the Kubernetes cluster:
-cluster-e2e:
-	@if [ -z "$(E2E_SCENARIO)" ]; then \
-	  echo "Missing E2E_SCENARIO. Example:"; \
-	  echo "  make cluster-e2e E2E_SCENARIO=fft-gsm8k-rl-x2 E2E_ARGS=\"base_model=Qwen/Qwen3-8B steps=30 jitter_sec=5\""; \
-	  exit 2; \
-	fi; \
-	set -- --scenario "$(E2E_SCENARIO)" --image "$(E2E_IMAGE)"; \
-	if [ -n "$(E2E_IMAGE_PULL_POLICY)" ]; then set -- "$$@" --image-pull-policy "$(E2E_IMAGE_PULL_POLICY)"; fi; \
-	if [ -n "$(E2E_ARGS)" ]; then set -- "$$@" --args "$(E2E_ARGS)"; fi; \
-	if [ -n "$(E2E_NAMESPACE)" ]; then set -- "$$@" --namespace "$(E2E_NAMESPACE)"; fi; \
-	if [ -n "$(WEIGHT_SYNC_STRATEGY)" ]; then set -- "$$@" --weight-sync-strategy "$(WEIGHT_SYNC_STRATEGY)"; fi; \
-	python3 scripts/run_cluster_e2e.py "$$@"
 
 # Before/after performance comparison on the cluster (see scripts/perf_compare.py):
 #   make perf-compare PERF_BEFORE=api-server=<img>,worker=<img> PERF_AFTER=api-server=<img>,worker=<img>

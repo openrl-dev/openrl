@@ -113,12 +113,11 @@ A model chooses TPU with `openrl.trainer_accel_prefs` and
 export TINKER_TAGS="openrl.trainer_accel_prefs=tpu,openrl.sampler_accel_prefs=tpu"
 ```
 
-Full fine-tuning also requires `openrl.exclusive=true`. The e2e script sets
-both accelerator tags from one argument:
+Full fine-tuning also requires `openrl.exclusive=true`. The E2E runner sets
+both accelerator tags automatically for TPU suites:
 
 ```bash
-uv run --extra cpu python scripts/run_training_e2e.py scenario=lora-gsm8k-rl \
-  base_url=http://127.0.0.1:23500 accelerator=tpu steps=10
+./tests/e2e/run.sh test --suite tpu
 ```
 
 The first `create_model` creates a trainer Workload and Pod, and the first

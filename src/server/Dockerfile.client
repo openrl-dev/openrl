@@ -25,10 +25,10 @@ COPY examples/pyproject.toml examples/uv.lock ./examples/
 ENV UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=1
 
-# Sync CPU-only dependencies for root (with cluster extra for kubernetes launcher) and examples
+# Sync CPU-only dependencies for root (cluster + pytest in dev) and examples
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-install-project --extra cluster && \
-    uv --project examples sync --frozen --no-install-project
+    uv sync --frozen --no-install-project --extra cluster --extra dev && \
+    uv --project examples sync --frozen --no-install-project --extra test
 
 # Copy only client-relevant trees (plus README.md for pyproject.toml metadata)
 # so docs/site/scheduler edits do not bust cache.
@@ -45,9 +45,9 @@ ENV PYTHONPATH="/app/src:/app/examples:/app:$PYTHONPATH"
 # their files on every start (8 s on an idle node, 27 s with a dozen clients
 # starting at once). UV_NO_SYNC keeps `uv run` from re-checking the environments.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --extra cluster && \
-    uv --project examples sync --frozen
+    uv sync --frozen --extra cluster --extra dev && \
+    uv --project examples sync --frozen --extra test
 ENV UV_NO_SYNC=1
 
 WORKDIR /app
-ENTRYPOINT ["uv", "run", "python", "scripts/run_training_e2e.py"]
+ENTRYPOINT ["uv", "--project", "examples", "run", "pytest", "-o", "addopts=", "-c", "pyproject.toml", "tests/e2e"]
