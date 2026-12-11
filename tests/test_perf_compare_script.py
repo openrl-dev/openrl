@@ -93,8 +93,13 @@ class PerfCompareScriptTest(unittest.TestCase):
     pod = manifest["spec"]["template"]["spec"]
     self.assertEqual(manifest["metadata"]["name"], "perf-b1-qwen-lora-1")
     self.assertEqual(pod["volumes"][0]["persistentVolumeClaim"]["claimName"], "open-rl-shared-zonal")
-    self.assertIn("steps=3", pod["containers"][0]["args"])
+    self.assertEqual(pod["containers"][0]["command"], ["uv", "--project", "examples", "run", "python", "-m", "recipes.math_rl.train_cli"])
+    self.assertIn("max_steps=3", pod["containers"][0]["args"])
     self.assertIn({"name": "TINKER_TAGS", "value": "openrl.recipe=rl"}, pod["containers"][0]["env"])
+
+    fft_job = perf_compare.Job("gemma-fft-x", "gemma-fft-x", "fft-gsm8k-rl", "google/gemma-4-E2B", "openrl.exclusive=true,openrl.recipe=rl")
+    fft_env = perf_compare.job_manifest(fft_job, "b1", 3, "open-rl-shared-zonal", "openrl-system")["spec"]["template"]["spec"]["containers"][0]["env"]
+    self.assertIn({"name": "TINKER_TAGS", "value": "openrl.exclusive=true,openrl.recipe=rl,openrl.fine_tuning_type=full"}, fft_env)
 
 
 if __name__ == "__main__":

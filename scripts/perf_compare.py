@@ -92,16 +92,23 @@ def load_workload(path: Path) -> list[Job]:
 
 def job_manifest(job: Job, run: str, steps: int, pvc: str, namespace: str) -> dict[str, Any]:
   labels = {"app": APP_LABEL, RUN_LABEL: run}
+  is_fft = job.scenario.startswith("fft")
+  tags = [t for t in job.tags.split(",") if t]
+  if is_fft and not any(t.startswith("openrl.fine_tuning_type=") for t in tags):
+    tags.append("openrl.fine_tuning_type=full")
   args = {
-    "scenario": job.scenario,
-    "uv_extra": "cpu",
+    "env": "gsm8k",
+    "model_name": job.model,
+    "max_steps": steps,
     "base_url": "http://open-rl-api-server-service:23500",
-    "base_model": job.model,
-    "steps": steps,
+    "log_path": f"/mnt/shared/open-rl/runs/perf/{run}/{job.name}",
     "group_size": 8,
     "groups_per_batch": 8,
     "max_tokens": 512,
-    "log_dir": f"/mnt/shared/open-rl/runs/perf/{run}/{job.name}",
+    "learning_rate": "1e-5" if is_fft else "1e-4",
+    "temperature": "1.0",
+    "eval_every": 0,
+    "save_every": 0,
   }
   return {
     "apiVersion": "batch/v1",
@@ -120,11 +127,13 @@ def job_manifest(job: Job, run: str, steps: int, pvc: str, namespace: str) -> di
             {
               "name": "client",
               "image": CLIENT_IMAGE,
+              "command": ["uv", "--project", "examples", "run", "python", "-m", "recipes.math_rl.train_cli"],
               "args": [f"{k}={v}" for k, v in args.items()],
               "env": [
                 {"name": "PYTHONUNBUFFERED", "value": "1"},
                 {"name": "HF_HOME", "value": "/mnt/shared/open-rl/huggingface"},
-                {"name": "TINKER_TAGS", "value": job.tags},
+                {"name": "TINKER_API_KEY", "value": "tml-dummy-key"},
+                {"name": "TINKER_TAGS", "value": ",".join(tags)},
               ],
               # Small requests: every job's client runs at once on the CPU nodes.
               "resources": {"requests": {"cpu": "500m", "memory": "2Gi"}, "limits": {"memory": "8Gi"}},

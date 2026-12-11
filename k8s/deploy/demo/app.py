@@ -78,7 +78,9 @@ def slug(model: str) -> str:
 
 
 def job_manifest(run: str, job: str, kind: str, model: str, steps: int, seed: int) -> dict:
-  scenario = f"{kind}-gsm8k-rl"
+  tags = ["openrl.recipe=rl", f"openrl.client_log_id={job}"]
+  if kind == "fft":
+    tags.append("openrl.fine_tuning_type=full")
   labels = {"app": APP_LABEL, RUN_LABEL: run, "openrl.io/demo-kind": kind, "openrl.io/demo-model": slug(model), "openrl.io/demo-seed": str(seed)}
   return {
     "apiVersion": "batch/v1",
@@ -103,26 +105,31 @@ def job_manifest(run: str, job: str, kind: str, model: str, steps: int, seed: in
               "name": "client",
               "image": CLIENT_IMAGE,
               "imagePullPolicy": "IfNotPresent",
+              "command": ["uv", "--project", "examples", "run", "python", "-m", "recipes.math_rl.train_cli"],
               "args": [
-                f"scenario={scenario}",
-                "uv_extra=cpu",
+                "env=gsm8k",
+                f"model_name={model}",
+                f"max_steps={steps}",
                 f"base_url={API_SERVER}",
                 # one directory per job under RUNS_ROOT; the Metrics tab reads the job's metrics.jsonl from it
-                f"log_dir={RUNS_ROOT}/{job}",
-                f"base_model={model}",
-                f"steps={steps}",
+                f"log_path={RUNS_ROOT}/{job}",
                 "group_size=8",
                 "groups_per_batch=8",
                 "max_tokens=512",
-                f"extra=seed={seed}",
+                f"learning_rate={'1e-4' if kind == 'lora' else '1e-5'}",
+                "temperature=1.0",
+                "eval_every=0",
+                "save_every=0",
+                f"seed={seed}",
               ],
               # openrl.recipe=rl makes the API server start the sampler with the trainer instead of on the first sample
               # request; openrl.client_log_id names the Job on the run's record, which is how this app finds the run
-              # its Job created. The e2e script merges its own openrl. settings into this variable.
+              # its Job created.
               "env": [
                 {"name": "PYTHONUNBUFFERED", "value": "1"},
                 {"name": "HF_HOME", "value": "/mnt/shared/open-rl/huggingface"},
-                {"name": "TINKER_TAGS", "value": f"openrl.recipe=rl,openrl.client_log_id={job}"},
+                {"name": "TINKER_API_KEY", "value": "tml-dummy-key"},
+                {"name": "TINKER_TAGS", "value": ",".join(tags)},
               ],
               "resources": {"requests": {"cpu": "1", "memory": "4Gi"}, "limits": {"memory": "12Gi"}},
               "volumeMounts": [{"name": "shared-storage", "mountPath": "/mnt/shared"}],
