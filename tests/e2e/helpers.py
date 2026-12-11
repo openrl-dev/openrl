@@ -143,19 +143,28 @@ def run_script(name: str, args: list[str], *, mode: str = "lora", recipe: str = 
     "PYTHONPATH": f"{REPO_ROOT / 'examples'}:{os.environ['PYTHONPATH']}" if os.environ.get("PYTHONPATH") else str(REPO_ROOT / "examples"),
   }
   lines: list[str] = []
-  with subprocess.Popen(
-    [sys.executable, *args], cwd=REPO_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
-  ) as proc:
-    assert proc.stdout is not None
-    for line in proc.stdout:
-      sys.stdout.write(line)
-      sys.stdout.flush()
-      lines.append(line)
-    rc = proc.wait()
-  output = "".join(lines)
   try:
+    with subprocess.Popen(
+      [sys.executable, *args], cwd=REPO_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+    ) as proc:
+      try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+          sys.stdout.write(line)
+          sys.stdout.flush()
+          lines.append(line)
+        rc = proc.wait()
+      except BaseException:
+        proc.terminate()
+        try:
+          proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+          proc.kill()
+          proc.wait()
+        raise
     assert rc == 0, f"{name} exited {rc}"
   finally:
+    output = "".join(lines)
     mids = set(MODEL_ID_RE.findall(output))
     if (ckpt := log_dir / "checkpoints.jsonl").exists():
       mids.update(re.findall(r"tinker://([a-z0-9-]+(?::train:\d+)?)/", ckpt.read_text()))

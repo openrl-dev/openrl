@@ -117,7 +117,7 @@ Full fine-tuning also requires `openrl.exclusive=true`. The E2E runner sets
 both accelerator tags automatically for TPU suites:
 
 ```bash
-./tests/e2e/run.sh test --suite tpu
+./tests/e2e/run.sh test --namespace openrl-system --suite tpu
 ```
 
 The first `create_model` creates a trainer Workload and Pod, and the first

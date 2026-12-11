@@ -233,7 +233,7 @@ deploy() {
   t0="$(date +%s)"
   if [[ "$NAMESPACE" != "openrl-system" && "$OVERLAY" == "fft" ]]; then
     ds_list="$(kubectl --context "$CONTEXT" get ds -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' 2>/dev/null || true)"
-    other_ds="$(grep -v "^${NAMESPACE}/" <<< "$ds_list" || true)"
+    other_ds="$(grep -vE "^(${NAMESPACE}/|e2e-ci-)" <<< "$ds_list" || true)"
     grep -q '/snapshot-agent$' <<< "$other_ds" && skip_sa=1
     grep -q '/open-rl-accel-timeslicer$' <<< "$other_ds" && skip_ts=1
   fi
