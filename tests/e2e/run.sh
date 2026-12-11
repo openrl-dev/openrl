@@ -113,18 +113,37 @@ resolve_target() {
   REGISTRY="${REGISTRY%/}"
 }
 
+git_main_ref() {
+  local r
+  for r in upstream/main origin/main main; do
+    if (cd "$REPO_ROOT" && git rev-parse --verify "$r" >/dev/null 2>&1); then echo "$r"; return; fi
+  done
+}
+
 build_one() {
-  local name="$1" df ctx stage base="" dhash ref t0 cand
+  local name="$1" df ctx stage base="" dhash ref t0 cand main_ref
   IFS='|' read -r df ctx stage <<< "$(component_meta "$name")"
   dhash="deps-$(deps_hash "$name" "$df")"
   ref="${REGISTRY}/${name}:${TAG}"
+  main_ref="$(git_main_ref)"
 
-  if [[ $FULL -eq 0 && -n "$stage" && -f "$REPO_ROOT/src/server/Dockerfile.overlay" ]] && \
-     ! (cd "$REPO_ROOT" && git diff --diff-filter=DR --name-only HEAD -- src/ 2>/dev/null | grep -q .); then
+  local overlay_paths=(src/)
+  [[ "$stage" == "client" ]] && overlay_paths+=(examples/ tests/ scripts/)
+  local dep_files=("$df" pyproject.toml uv.lock examples/pyproject.toml examples/uv.lock)
+
+  local has_deletes=0 deps_changed=0
+  if (cd "$REPO_ROOT" && git diff --diff-filter=DR --name-only HEAD -- "${overlay_paths[@]}" 2>/dev/null | grep -q .) || \
+     { [[ -n "$main_ref" ]] && (cd "$REPO_ROOT" && git diff --diff-filter=DR --name-only "${main_ref}...HEAD" -- "${overlay_paths[@]}" 2>/dev/null | grep -q .); }; then
+    has_deletes=1
+  fi
+  if (cd "$REPO_ROOT" && git status --porcelain -- "${dep_files[@]}" 2>/dev/null | grep -q .) || \
+     { [[ -n "$main_ref" ]] && (cd "$REPO_ROOT" && git diff --name-only "${main_ref}...HEAD" -- "${dep_files[@]}" 2>/dev/null | grep -q .); }; then
+    deps_changed=1
+  fi
+
+  if [[ $FULL -eq 0 && -n "$stage" && $has_deletes -eq 0 && -f "$REPO_ROOT/src/server/Dockerfile.overlay" ]]; then
     local cands=("${REGISTRY}/${name}:${dhash}")
-    if ! (cd "$REPO_ROOT" && git status --porcelain -- "$df" pyproject.toml uv.lock examples/pyproject.toml examples/uv.lock 2>/dev/null | grep -q .); then
-      cands+=("${REGISTRY}/${name}:latest" "${UPSTREAM}/${name}:latest")
-    fi
+    [[ $deps_changed -eq 0 ]] && cands+=("${REGISTRY}/${name}:latest" "${UPSTREAM}/${name}:latest")
     for cand in "${cands[@]}"; do
       if docker buildx imagetools inspect "$cand" >/dev/null 2>&1; then base="$cand"; break; fi
     done
@@ -183,12 +202,20 @@ render_manifests() {
     if [[ "$NAMESPACE" != "openrl-system" || -n "${STORAGE_SIZE:-}" ]]; then printf 'patches:\n'; fi
     if [[ "$NAMESPACE" != "openrl-system" ]]; then
       for crb in open-rl-fleet-reader snapshot-agent; do
+        [[ "$crb" == "snapshot-agent" && "${SKIP_SNAPSHOT_AGENT:-0}" == "1" ]] && continue
         printf '  - target: {kind: ClusterRoleBinding, name: %s}\n    patch: |-\n      - {op: replace, path: /metadata/name, value: %s-%s}\n      - {op: replace, path: /subjects/0/namespace, value: %s}\n' \
           "$crb" "$crb" "$NAMESPACE" "$NAMESPACE"
       done
       if [[ "$OVERLAY" == "lora" || "$OVERLAY" == "fft" ]]; then
         printf '  - target: {kind: DaemonSet, name: nvidia-dcgm-exporter}\n    patch: |-\n      $patch: delete\n      apiVersion: apps/v1\n      kind: DaemonSet\n      metadata: {name: nvidia-dcgm-exporter}\n'
         printf '  - target: {kind: PodMonitoring, name: nvidia-dcgm-exporter-scraper}\n    patch: |-\n      $patch: delete\n      apiVersion: monitoring.googleapis.com/v1\n      kind: PodMonitoring\n      metadata: {name: nvidia-dcgm-exporter-scraper}\n'
+      fi
+      if [[ "$OVERLAY" == "fft" && "${SKIP_SNAPSHOT_AGENT:-0}" == "1" ]]; then
+        printf '  - target: {kind: DaemonSet, name: snapshot-agent}\n    patch: |-\n      $patch: delete\n      apiVersion: apps/v1\n      kind: DaemonSet\n      metadata: {name: snapshot-agent}\n'
+        printf '  - target: {kind: ClusterRoleBinding, name: snapshot-agent}\n    patch: |-\n      $patch: delete\n      apiVersion: rbac.authorization.k8s.io/v1\n      kind: ClusterRoleBinding\n      metadata: {name: snapshot-agent}\n'
+      fi
+      if [[ "$OVERLAY" == "fft" && "${SKIP_TIMESLICER:-0}" == "1" ]]; then
+        printf '  - target: {kind: DaemonSet, name: open-rl-accel-timeslicer}\n    patch: |-\n      $patch: delete\n      apiVersion: apps/v1\n      kind: DaemonSet\n      metadata: {name: open-rl-accel-timeslicer}\n'
       fi
       if [[ "${VLLM_ENFORCE_EAGER:-1}" == "1" ]]; then
         printf "  - target: {kind: Deployment, name: open-rl-api-server}\n    patch: |-\n      - {op: add, path: /spec/template/spec/containers/0/env/-, value: {name: VLLM_ENFORCE_EAGER, value: '1'}}\n"
@@ -202,9 +229,15 @@ render_manifests() {
 }
 
 deploy() {
-  local t0 dep
+  local t0 dep skip_sa=0 skip_ts=0 ds_list other_ds
   t0="$(date +%s)"
-  render_manifests | kubectl --context "$CONTEXT" apply --server-side --force-conflicts -f -
+  if [[ "$NAMESPACE" != "openrl-system" && "$OVERLAY" == "fft" ]]; then
+    ds_list="$(kubectl --context "$CONTEXT" get ds -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' 2>/dev/null || true)"
+    other_ds="$(grep -v "^${NAMESPACE}/" <<< "$ds_list" || true)"
+    grep -q '/snapshot-agent$' <<< "$other_ds" && skip_sa=1
+    grep -q '/open-rl-accel-timeslicer$' <<< "$other_ds" && skip_ts=1
+  fi
+  SKIP_SNAPSHOT_AGENT="$skip_sa" SKIP_TIMESLICER="$skip_ts" render_manifests | kubectl --context "$CONTEXT" apply --server-side --force-conflicts -f -
   for dep in redis-store open-rl-scheduler open-rl-api-server; do
     kubectl --context "$CONTEXT" -n "$NAMESPACE" rollout status "deployment/${dep}" --timeout=300s
   done
@@ -242,12 +275,18 @@ on_exit() {
 }
 
 run_tests() {
-  local base_url="${BASE_URL:-${OPEN_RL_BASE_URL:-}}" port="${OPEN_RL_PORT_FORWARD:-}" p deadline t0 venv accel="${ACCEL:-gpu}" target="tests/e2e"
+  local base_url="${BASE_URL:-${OPEN_RL_BASE_URL:-}}" port="${OPEN_RL_PORT_FORWARD:-}" p deadline t0 venv accel="${ACCEL:-gpu}" target="tests/e2e" arg
   local extra=()
   case "$SUITE" in
     gpu)
       extra=(-m "lora and not slow")
-      [[ " ${PYTEST_ARGS[*]:-} " == *" -k "* ]] || extra=(-n 4 "${extra[@]}") ;;
+      local use_xdist=1
+      for arg in "${PYTEST_ARGS[@]+"${PYTEST_ARGS[@]}"}"; do
+        case "$arg" in
+          -k|-k*|-s|--capture=no|-n|-n*|tests/*|*.py|*.py::*) use_xdist=0; break ;;
+        esac
+      done
+      [[ $use_xdist -eq 1 ]] && extra=(-n 4 "${extra[@]}") ;;
     tpu)      accel="tpu"; target="tests/e2e/test_gsm8k.py"; extra=(-m "lora") ;;
     fft)      extra=(-m "fft and not slow") ;;
     tpu-full) accel="tpu"; extra=(-m "(lora or fft) and not slow and not gpu") ;;
@@ -286,7 +325,7 @@ run_tests() {
     done
   fi
   t0="$(date +%s)"
-  local targets=("$target") arg
+  local targets=("$target")
   for arg in "${PYTEST_ARGS[@]+"${PYTEST_ARGS[@]}"}"; do
     if [[ "$arg" == tests/* || "$arg" == *.py || "$arg" == *.py::* ]]; then targets=(); break; fi
   done

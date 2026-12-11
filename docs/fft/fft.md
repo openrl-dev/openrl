@@ -292,19 +292,19 @@ The following environment variables govern multi-tenant GPU execution across API
 ### Reference E2E Invocation Commands
 To execute single-job FFT RL benchmark verification:
 ```bash
-make test e2e tiny-fft-rl TRAINING_TEST_ARGS="sampling_backend=vllm trainer_gpu=0 sampler_gpu=1 steps=10"
+STEPS=10 ./tests/e2e/run.sh test --suite fft -- -k test_rl_fft_delta
 ```
 To execute concurrent dual-job time-slicing verification:
 ```bash
-make test e2e tiny-fft-rl-x2 TRAINING_TEST_ARGS="sampling_backend=vllm trainer_gpu=0 sampler_gpu=1 steps=5"
+STEPS=5 ./tests/e2e/run.sh test --suite full -- -k test_gsm8k_concurrent_fft_x2
 ```
-To verify two concurrent jobs on different model families (each job must get its own tokenizer, names and workers):
+To verify two concurrent jobs on different model families (each job gets its own tokenizer, names, and workers):
 ```bash
-make test e2e tiny-fft-rl-x2-families TRAINING_TEST_ARGS="sampling_backend=vllm trainer_gpu=0 sampler_gpu=1 base_model=Qwen/Qwen3-0.6B second_base_model=google/gemma-4-e2b"
+MODEL=Qwen/Qwen3-0.6B SECOND_MODEL=google/gemma-4-e2b ./tests/e2e/run.sh test --suite full -- -k test_multi_family_lora
 ```
-To run two Text-to-SQL FFT RL experiments side by side, give each job its own overrides with `extra_a=` / `extra_b=` (layered over `extra=`); setting `model.base_model` in one of them switches that job's model and tokenizer:
+To run the full FFT suite against an isolated namespace:
 ```bash
-make test e2e fft-textsql-rl-x2 TRAINING_TEST_ARGS="sampling_backend=vllm trainer_gpu=0 sampler_gpu=1 steps=40 base_model=google/gemma-4-e2b extra_a='rl.learning_rate=1e-6' extra_b='rl.learning_rate=5e-6'"
+./tests/e2e/run.sh test --deploy --suite fft
 ```
 
 ---

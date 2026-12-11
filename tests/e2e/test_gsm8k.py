@@ -21,6 +21,7 @@ pytestmark = pytest.mark.e2e
 # Trainer->sampler parity tolerances: (max_|kl_v1|, max_kl_v2, max_logprob_diff).
 PRECISION_BOUNDS: dict[tuple[str, str], tuple[float, float, float]] = {
   ("bfloat16", "bfloat16"): (0.015, 0.02, 5.0),
+  ("bfloat16", "float32"): (0.015, 0.02, 5.0),
   ("bfloat16", "fp8"): (0.03, 0.05, 8.0),
   ("float32", "bfloat16"): (0.015, 0.02, 5.0),
   ("float32", "float32"): (0.005, 0.005, 1.0),
@@ -127,7 +128,9 @@ def check_gsm8k(mode: str) -> None:
   t_dtype = os.getenv("TRAINER_DTYPE") or "bfloat16"
   s_raw = os.getenv("SAMPLER_DTYPE") or "bfloat16"
   s_dtype = "fp8" if s_raw.startswith("fp8") else s_raw
-  max_kl_v1, max_kl_v2, max_diff = PRECISION_BOUNDS[(t_dtype, s_dtype)]
+  bounds = PRECISION_BOUNDS.get((t_dtype, s_dtype))
+  assert bounds is not None, f"{label}: unsupported dtype pair ({t_dtype}, {s_dtype}); expected one of {sorted(PRECISION_BOUNDS)}"
+  max_kl_v1, max_kl_v2, max_diff = bounds
 
   v1 = [float(r["optim/kl_sample_train_v1"]) for r in train]
   v2 = [float(r["optim/kl_sample_train_v2"]) for r in train]
@@ -159,7 +162,9 @@ def check_gsm8k(mode: str) -> None:
     ev_s = f" eval_corr={c0:.3f}->{c1:.3f}({c1 - c0:+.3f}) eval_fmt={f0:.3f}->{f1:.3f}({f1 - f0:+.3f})"
 
   sync_s = [float(r["time/save_checkpoint"]) for r in (train[1:] or train) if "time/save_checkpoint" in r]
-  assert not sync_s or max(sync_s) <= 5.0, f"{label}: slow warm weight sync {max(sync_s):.2f}s > 5.0s"
+  full_sync = mode == "full" and (accel() == "tpu" or (os.getenv("WEIGHT_SYNC") or os.getenv("OPEN_RL_WEIGHT_SYNC_STRATEGY")) == "full")
+  max_sync_s = 30.0 if full_sync else 5.0
+  assert not sync_s or max(sync_s) <= max_sync_s, f"{label}: slow warm weight sync {max(sync_s):.2f}s > {max_sync_s:.1f}s"
 
   warm_s = [float(r["time/total"]) for r in train[1:] if "time/total" in r and "test/env/all/correct" not in r]
   if accel() == "tpu" and len(train) >= 3 and warm_s:

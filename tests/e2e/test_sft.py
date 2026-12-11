@@ -28,7 +28,8 @@ def sft_step(trainer: Any, tok: Any, lr: float) -> float:
 
 def run_sft_overfit_and_resume(mode: str) -> None:
   lr = 1e-3 if mode == "lora" else 1e-5
-  with open_model(mode=mode, recipe="sft") as (tr, tok):
+  extra = {"weight_sync": "full"} if mode == "full" else {}
+  with open_model(mode=mode, recipe="sft", **extra) as (tr, tok):
     l0 = sft_step(tr, tok, 0.0)
     for _ in range(max(steps(), 2)):
       sft_step(tr, tok, lr)
@@ -38,7 +39,7 @@ def run_sft_overfit_and_resume(mode: str) -> None:
 
     ckpt = tr.save_state("sft-final").result().path
     assert ckpt.startswith("tinker://")
-    with open_model(mode=mode, recipe="sft", from_state=ckpt) as (resumed, _):
+    with open_model(mode=mode, recipe="sft", from_state=ckpt, **extra) as (resumed, _):
       l_resumed = sft_step(resumed, tok, 0.0)
       assert l_resumed < l0 and l_resumed <= l1 * 1.25 + 0.05, f"resumed loss {l_resumed:.4f} did not match trained {l1:.4f} (initial {l0:.4f})"
 

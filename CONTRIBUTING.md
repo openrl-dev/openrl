@@ -93,13 +93,12 @@ make test                                     # fast unit tests
 make test piglatin                            # pig-latin example end-to-end tests
 ```
 
-End-to-end GPU integration tests boot a real backend and run actual SFT/RL training. They
-require a GPU and use the `gpu` extra:
+End-to-end cluster tests run SFT and RL scenarios against an OpenRL cluster via `tests/e2e/run.sh`:
 
 ```bash
-make test e2e tiny-lora                       # minimal LoRA overfit test
-make test e2e tiny-fft                        # full fine-tuning (requires redis-server)
-make test e2e tiny-rl                         # sample -> reward -> train loop
+./tests/e2e/run.sh test --suite gpu           # parallel LoRA SFT + RL + GSM8K suite
+./tests/e2e/run.sh test --suite fft           # full fine-tuning SFT + RL + GSM8K suite
+./tests/e2e/run.sh test --suite tpu           # TPU GSM8K check
 ```
 
 Most contributors develop on a machine without a local NVIDIA GPU and use a remote GPU VM as

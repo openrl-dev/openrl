@@ -139,7 +139,7 @@ make build-images push-images IMAGE_TAG=$(cat VERSION 2>/dev/null || echo latest
 > **Never Overwrite Tags or Rely on `Always` Pull Policies**: All dynamic worker pod templates intentionally employ `imagePullPolicy: IfNotPresent`. Re-pulling the massive 24GB image on every deployment takes upwards of 5+ minutes, which heavily throttles dev iterations. Consequently, if you rebuild an image without bumping the version, Kubernetes nodes will silently reuse the cached, stale local image. You **must always increment the tag** (e.g. `0.3.13` -> `0.3.14`) to guarantee a fresh layer download.
 
 ### Cleaning Up Stale Worker Pods & Background Tasks
-Aborting an E2E test harness (`make test e2e ...`) leaves background client tasks and active Kubernetes worker pods running. Always terminate stale client tasks and clean up worker pods cleanly by label before relaunching runs:
+Aborting an E2E test run (`./tests/e2e/run.sh test ...`) can leave active Kubernetes worker pods running. Clean up stale worker pods cleanly by label before relaunching runs:
 ```bash
 kubectl delete job -l app=open-rl-e2e-client --ignore-not-found
 kubectl delete pods -l timeslice.io/group=trainers --ignore-not-found
@@ -168,7 +168,7 @@ kubectl delete pods -l app=open-rl-accel-timeslicer --grace-period=0 --force
 ```
 
 ### Monitoring Live Training Progression inside API server Pod
-When a cluster benchmark job (`make cluster-e2e ...`) is running, live step-by-step metrics (`metrics.jsonl`) are written to shared NFS storage (`/mnt/shared/open-rl/runs/fft-gsm8k-rl/open-rl-tmp/...`). To inspect a clean progression table of live metrics (`Step | Accuracy | Reward | Sampling | Train Step | Save Delta | Total Step Time`) directly inside the API server pod:
+When a cluster benchmark job is running, live step-by-step metrics (`metrics.jsonl`) are written to `/tmp/open-rl-e2e/` locally (or shared NFS storage `/mnt/shared/open-rl/runs/...` for in-cluster jobs). To inspect a clean progression table of live metrics (`Step | Accuracy | Reward | Sampling | Train Step | Save Delta | Total Step Time`) directly inside the API server pod:
 ```bash
 kubectl exec deployment/open-rl-api-server -- python3 -c '
 import json, os
