@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from server import api_server
 from server.model_metadata import TrainingModelMetadata
-from server.observability import cloud_logging, fleet, metrics
+from server.observability import cloud_logging, fleet, loki, metrics
 from server.store import InMemoryStateStore
 from server.worker_manager import FAILED, READY, STARTING, STOPPED, WAITING_FOR_PLACEMENT
 
@@ -323,7 +323,7 @@ class LogsTest(ApiTest):
     unknown = self.get("/api/v1/inspect/logs?run_id=r1")
 
     self.assertEqual((unset["available"], unset["error"]), (False, "No log store configured. Set OPEN_RL_LOG_STORE; see docs/configuration.md."))
-    self.assertEqual((unknown["available"], unknown["error"]), (False, "Unknown OPEN_RL_LOG_STORE 'splunk'; supported: cloud-logging"))
+    self.assertEqual((unknown["available"], unknown["error"]), (False, "Unknown OPEN_RL_LOG_STORE 'splunk'; supported: cloud-logging, loki"))
     self.assertEqual(self.sent, [])
 
   def test_client_logs_are_the_lines_labelled_with_its_id(self):
@@ -344,6 +344,107 @@ class LogsTest(ApiTest):
     body = self.get("/api/v1/inspect/logs?run_id=r1&pod=client", **{"model_meta:r1": meta()})
 
     self.assertEqual((body["available"], body["error"]), (False, "This run set no openrl.client_log_id; see docs/configuration.md."))
+    self.assertEqual(self.sent, [])
+
+
+class LokiLogsTest(ApiTest):
+  WINDOW = "since=2026-10-01T00:00:00Z&until=2026-10-01T01:00:00Z"
+  SINCE = int(datetime(2026, 10, 1, tzinfo=UTC).timestamp()) * 10**9
+  UNTIL = SINCE + 3600 * 10**9
+
+  def setUp(self):
+    super().setUp()
+    self.sent = []
+    self.lines: list[tuple[int, dict, str]] = []
+
+    async def send(method: str, url: str, params: dict, headers: dict) -> httpx.Response:
+      # Loki's query_range: start inclusive, end exclusive, the newest limit lines, and no promised order among lines
+      # that share a timestamp, so the order of those flips on every call.
+      self.sent.append((method, url, params, headers))
+      flip = len(self.sent) % 2 == 0
+      inside = [line for line in self.lines if params["start"] <= line[0] < params["end"]]
+      inside = sorted(reversed(inside) if flip else inside, key=lambda line: line[0], reverse=True)[: params["limit"]]
+      streams: dict[str, dict] = {}
+      for ns, labels, text in inside:
+        streams.setdefault(json.dumps(labels, sort_keys=True), {"stream": labels, "values": []})["values"].append([str(ns), text])
+      body = {"status": "success", "data": {"resultType": "streams", "result": list(streams.values())}}
+      return httpx.Response(200, json=body, request=httpx.Request(method, url))
+
+    env = {"OPEN_RL_WORKER_NAMESPACE": "ns", "OPEN_RL_LOG_STORE": "loki:http://loki-gateway.monitoring/"}
+    self.enterContext(mock.patch.dict(os.environ, env))
+    self.enterContext(mock.patch.object(loki, "send", send))
+
+  def line(self, seconds: int, pod: str, stream: str, text: str) -> None:
+    self.lines.append((self.SINCE + seconds * 10**9, {"namespace": "ns", "pod": pod, "node_name": "n1", "stream": stream}, text))
+
+  def test_logs_read_only_the_runs_pods_from_loki_and_page_through_lines_that_share_a_timestamp(self):
+    self.line(30, "orw-fft-r1-trainer", "stdout", "step 3")
+    for pod, text in (("orw-fft-r1-sampler-1", "INFO sampled"), ("orw-fft-r1-trainer", "WARNING slow"), ("orw-fft-r1-trainer", "boom")):
+      self.line(20, pod, "stderr", text)
+    self.line(10, "orw-fft-r1-trainer", "stdout", "step 1")
+    self.lines.append((self.SINCE - 1, {"namespace": "ns", "pod": "orw-fft-r1-trainer"}, "before the window"))
+    self.lines.append((self.UNTIL, {"namespace": "ns", "pod": "orw-fft-r1-trainer"}, "the window's last nanosecond"))
+
+    asyncio.run(self.store.set_value("open_rl:model_meta:r1", meta(fine_tuning_type="full")))
+
+    def every_page(limit: int) -> list[dict]:
+      pages = [self.get(f"/api/v1/inspect/logs?run_id=r1&{self.WINDOW}&limit={limit}")]
+      while cursor := pages[-1]["next_cursor"]:
+        pages.append(self.get(f"/api/v1/inspect/logs?run_id=r1&{self.WINDOW}&limit={limit}&cursor={cursor}"))
+        self.assertLess(len(pages), 10, "paging does not end")
+      self.assertTrue(all(page["available"] and page["source"] == "loki:http://loki-gateway.monitoring/" for page in pages))
+      return [record for page in pages for record in page["records"]]
+
+    # Pages of one line take two cursors in a row at the shared timestamp; pages of two cut through it.
+    for records in (every_page(1), every_page(2)):
+      self.assertEqual([r["message"] for r in records[:2]], ["the window's last nanosecond", "step 3"])
+      self.assertEqual(sorted(r["message"] for r in records[2:5]), ["INFO sampled", "WARNING slow", "boom"])
+      self.assertEqual([r["message"] for r in records[5:]], ["step 1"])
+      self.assertEqual(len({r["id"] for r in records}), 6)
+    by_message = {r["message"]: r for r in records}
+    self.assertEqual(by_message["step 3"]["timestamp"], "2026-10-01T00:00:30.000000000Z")
+    sampled = by_message["INFO sampled"]
+    self.assertEqual((sampled["pod"], sampled["role"], sampled["node"]), ("orw-fft-r1-sampler-1", "sampler", "n1"))
+    severities = {message: by_message[message]["severity"] for message in ("step 3", "INFO sampled", "WARNING slow", "boom")}
+    self.assertEqual(severities, {"step 3": "INFO", "INFO sampled": "INFO", "WARNING slow": "WARNING", "boom": "ERROR"})
+    self.assertEqual(by_message["the window's last nanosecond"]["severity"], "UNKNOWN")
+
+    method, url, params, headers = self.sent[0]
+    self.assertEqual((method, url, headers), ("GET", "http://loki-gateway.monitoring/loki/api/v1/query_range", {}))
+    self.assertEqual(params["query"], r'{namespace="ns", pod=~"orw\\-fft\\-r1\\-.*"}')
+    self.assertEqual((params["start"], params["end"], params["limit"], params["direction"]), (self.SINCE, self.UNTIL + 1, 1, "backward"))
+
+  def test_client_lines_are_read_as_the_tenant_with_the_search_and_severity_pushed_to_loki(self):
+    # The fake ignores the query, so the second line, which neither the search nor the severity matches, is left to the
+    # adapter's own severity filter.
+    self.lines.append((self.SINCE + 5, {"openrl_client": "c1", "stream": "stderr"}, "ERROR step 3. loss is nan"))
+    self.lines.append((self.SINCE + 4, {"openrl_client": "c1", "stream": "stderr"}, "INFO step 2. loss is 0.5"))
+    self.enterContext(mock.patch.dict(os.environ, {"OPEN_RL_LOKI_TENANT": "team-a"}))
+    path = f"/api/v1/inspect/logs?run_id=r1&pod=client&q=3.%20Loss&severity=ERROR&{self.WINDOW}"
+    body = self.get(path, **{"model_meta:r1": meta(fine_tuning_type="full", client_log_id="c1")})
+    self.get(f"/api/v1/inspect/logs?run_id=r1&pod=orw-fft-r1-trainer&{self.WINDOW}")
+
+    self.assertEqual([(r["message"], r["role"], r["severity"]) for r in body["records"]], [("ERROR step 3. loss is nan", "client", "ERROR")])
+    self.assertIsNone(body["next_cursor"])
+    _, _, params, headers = self.sent[0]
+    self.assertEqual(params["query"], r'{openrl_client="c1", stream="stderr"} |~ "(?i)3\\.\\ Loss"')
+    self.assertEqual(headers, {"X-Scope-OrgID": "team-a"})
+    self.assertEqual(self.sent[1][2]["query"], r'{namespace="ns", pod=~"orw\\-fft\\-r1\\-.*", pod="orw-fft-r1-trainer"}')
+
+  def test_loki_needs_its_url_and_rejects_a_cursor_it_did_not_hand_out(self):
+    os.environ["OPEN_RL_LOG_STORE"] = "loki"
+    no_url = self.get("/api/v1/inspect/logs?run_id=r1", **{"model_meta:r1": meta()})
+    os.environ["OPEN_RL_LOG_STORE"] = "loki:http://loki:3100"
+    client = TestClient(api_server.app)
+    malformed = client.get(f"/api/v1/inspect/logs?run_id=r1&{self.WINDOW}&cursor=t2")
+    other_window = client.get(f"/api/v1/inspect/logs?run_id=r1&{self.WINDOW}&cursor={self.UNTIL + 1}:0123456789abcdef")
+    # More digits than Python converts to an int by default.
+    oversized = client.get(f"/api/v1/inspect/logs?run_id=r1&{self.WINDOW}&cursor={'9' * 5000}:0123456789abcdef")
+
+    self.assertEqual(no_url["available"], False)
+    self.assertIn("Set OPEN_RL_LOG_STORE=loki:<url>", no_url["error"])
+    for response in (malformed, other_window, oversized):
+      self.assertEqual((response.status_code, response.json()), (400, {"error": "Invalid or expired log cursor; repeat the query without it"}))
     self.assertEqual(self.sent, [])
 
 

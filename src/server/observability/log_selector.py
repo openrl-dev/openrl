@@ -1,4 +1,4 @@
-"""What a log store reads for a run: its worker pods, or its client's lines."""
+"""What a log store reads for a run: its worker pods, or its client's lines; and what it raises for a cursor it cannot read."""
 
 from dataclasses import dataclass
 
@@ -20,3 +20,7 @@ class ClientLines:
 
 
 Selector = WorkerPods | ClientLines
+
+
+class InvalidCursor(ValueError):
+  """A cursor the store cannot read: not one of its pages' next_cursor."""
