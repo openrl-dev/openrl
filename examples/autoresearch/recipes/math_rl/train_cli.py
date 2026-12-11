@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import urllib.request
+from pathlib import Path
 
 import chz
 from tinker.types import LossFnType
@@ -62,11 +63,14 @@ if __name__ == "__main__":
       captured.update(MODEL_ID_RE.findall(record.getMessage()))
 
   tracker = Tracker()
-  logging.getLogger().addHandler(tracker)
+  sdk_logger = logging.getLogger("tinker")
+  sdk_logger.addHandler(tracker)
   try:
     asyncio.run(cli_main(cli_config))
   finally:
-    logging.getLogger().removeHandler(tracker)
+    sdk_logger.removeHandler(tracker)
+    if cli_config.log_path and (log_file := Path(cli_config.log_path) / "logs.log").exists():
+      captured.update(MODEL_ID_RE.findall(log_file.read_text(errors="replace")))
     if cli_config.base_url:
       for mid in sorted(captured):
         delete_model(cli_config.base_url, mid)
