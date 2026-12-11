@@ -1,20 +1,27 @@
 # syntax=docker/dockerfile:1
 
-# TPU trainer image. Same layout as src/server/Dockerfile, with no CUDA: a
+# TPU trainer images. Same layout as src/server/Dockerfile, with no CUDA: a
 # plain Ubuntu base and the `tpu` extra (torch-tpu and CPU torch from PyPI)
 # instead of `gpu` + `vllm`.
+#
+# Targets:
+#   trainer (default): single-chip TPU trainer image (OPEN_RL_TPU_TRAINER_IMAGE).
+#   torchtitan:        multi-chip TPU trainer image adding google-pytorch/torchtitan
+#                      and its locked packages on top of the same `tpu` base
+#                      (OPEN_RL_TORCHTITAN_IMAGE).
 
-FROM ubuntu:22.04
+FROM ubuntu:22.04 AS base
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     DEBIAN_FRONTEND=noninteractive \
     UV_FROZEN=1
 
-# git fetches the `cluster` extra's git dependency. Everything installs from
-# wheels, so no compiler. libgoogle-perftools4 is tcmalloc, preloaded below:
-# the trainer process runs over a thousand threads, and under glibc malloc its
-# resident memory grows every training step; tcmalloc halves that.
+# git fetches the `cluster` extra's git dependency (and torchtitan below).
+# Everything installs from wheels, so no compiler. libgoogle-perftools4 is
+# tcmalloc, preloaded below: the trainer process runs over a thousand threads,
+# and under glibc malloc its resident memory grows every training step;
+# tcmalloc halves that.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     git \
@@ -44,6 +51,57 @@ ENV UV_LINK_MODE=copy \
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-install-project --extra tpu --extra cluster
 
+# --- Multi-chip TorchTitan TPU trainer (`--target torchtitan`) ---
+# Lives in its own target because torchtitan pulls in jax, tokamax, triton and
+# torchao, which must not enter the project's lock. Branching from `base`
+# before `COPY src/ ./src/` shares the TPU base without busting the torchtitan
+# layer cache on source-only edits.
+FROM base AS torchtitan
+
+# Fetch google-pytorch/torchtitan at a pinned commit.
+ARG TORCHTITAN_COMMIT=d4014d3792d96fbf2cc5b0501e17a93a5e5c1c72
+RUN git clone --filter=blob:none --no-checkout https://github.com/google-pytorch/torchtitan.git /opt/torchtitan \
+    && git -C /opt/torchtitan checkout "${TORCHTITAN_COMMIT}" \
+    && rm -rf /opt/torchtitan/.git
+
+# torchtitan's locked dependencies, layered on top of the locked `tpu` venv.
+# Freezing the entire base venv as constraints ensures uv fails rather than
+# moving any package from uv.lock; --no-deps installs only the exact pinned
+# versions from requirements.torchtitan.lock, and `uv pip check` verifies the
+# combined environment has no missing or conflicting dependencies.
+COPY src/server/requirements.torchtitan.lock /tmp/requirements.torchtitan.lock
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip freeze --python /app/.venv/bin/python > /tmp/constraints.txt \
+    && uv pip install --python /app/.venv/bin/python --no-deps \
+       --extra-index-url https://download.pytorch.org/whl/cpu \
+       --index-strategy unsafe-best-match \
+       -c /tmp/constraints.txt \
+       -r /tmp/requirements.torchtitan.lock \
+    && uv pip check --python /app/.venv/bin/python \
+    && rm -f /tmp/constraints.txt /tmp/requirements.torchtitan.lock
+
+COPY README.md ./
+COPY src/ ./src/
+COPY tests/ ./tests/
+
+RUN uv sync --frozen --extra tpu --extra cluster --inexact
+
+# The worker's load line names the torchtitan commit it runs.
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONPATH="/app/src:/app:/opt/torchtitan" \
+    TORCH_TPU_DEFER_AND_FUSE=1 \
+    OPEN_RL_DEVICE=tpu \
+    OPEN_RL_TRAINER_BACKEND=torchtitan \
+    OPEN_RL_TORCHTITAN_COMMIT=${TORCHTITAN_COMMIT}
+
+# Verify TorchTitan Qwen3 (tied & untied) parity against Hugging Face on CPU during image build.
+RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 OPEN_RL_DEVICE=cpu uv run --no-sync python -m unittest tests.torchtitan_parity
+
+CMD ["uv", "run", "python", "-u", "-m", "server.training_requests_processor"]
+
+# --- Single-chip TPU trainer (default target) ---
+FROM base AS trainer
+
 # Copy only Python source (plus README.md for pyproject.toml metadata) so
 # doc/test/scheduler edits do not bust this layer.
 COPY README.md ./
@@ -60,7 +118,7 @@ RUN uv sync --frozen --extra tpu --extra cluster
 # and lives in the image rather than PodSpec.env so the TPU worker ConfigMap
 # can override it. OPEN_RL_DEVICE=tpu is set on the pod spec by the API server.
 ENV PATH="/app/.venv/bin:$PATH" \
-    PYTHONPATH="/app/src:/app:$PYTHONPATH" \
+    PYTHONPATH="/app/src:/app" \
     TORCH_TPU_DEFER_AND_FUSE=1
 
 CMD ["uv", "run", "python", "-u", "-m", "server.training_requests_processor"]

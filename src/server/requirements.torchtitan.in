@@ -1,0 +1,29 @@
+# Direct dependencies for google-pytorch/torchtitan layered on top of the locked
+# `tpu` + `cluster` extras in uv.lock. Packages already provided by uv.lock
+# (psutil, tensorboard, frozendict, portpicker, absl-py) are omitted here and
+# protected via constraints during install.
+#
+# jax/jaxlib 0.12.0.1 match torchtitan/experiments/tpu/requirements.txt.
+# tokamax is pinned to the latest stable release (0.0.18) rather than the
+# upstream nightly dev build; gated_delta_net (0.0.19.dev*) is only used by
+# Qwen3.5 linear attention, not the dense Qwen3 path.
+#
+# Regenerate src/server/requirements.torchtitan.lock with:
+#   uv export --frozen --no-hashes --no-emit-project --extra tpu --extra cluster -o /tmp/tpu-base.txt
+#   uv pip compile --python-version 3.12 --python-platform x86_64-unknown-linux-gnu \
+#     --extra-index-url https://download.pytorch.org/whl/cpu \
+#     --index-strategy unsafe-best-match --no-emit-index-url \
+#     -c /tmp/tpu-base.txt src/server/requirements.torchtitan.in \
+#     -o src/server/requirements.torchtitan.lock
+tyro>=1.0.5
+spmd_types==0.3.2
+attn-gym[linear]==0.0.8
+einops
+grain==0.2.18
+triton
+torchao==0.17.0
+jax==0.12.0.1
+jaxlib==0.12.0.1
+tokamax==0.0.18
+ml-goodput-measurement==0.2.3
+torch_remat @ git+https://github.com/meta-pytorch/remat.git@d302699b1c58f83fa2c7b03bc2593967e9530335

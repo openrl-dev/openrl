@@ -5,5 +5,7 @@ images:
     kind: ConfigMap
   - path: data/tpu-trainer
     kind: ConfigMap
+  - path: data/tpu-torchtitan-trainer
+    kind: ConfigMap
   - path: data/tpu-sampler
     kind: ConfigMap

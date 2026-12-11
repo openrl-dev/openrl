@@ -37,6 +37,11 @@ jobs:
           - image_name: tpu-trainer
             context: .
             dockerfile: src/server/Dockerfile.tpu
+            target: trainer
+          - image_name: tpu-torchtitan-trainer
+            context: .
+            dockerfile: src/server/Dockerfile.tpu
+            target: torchtitan
           - image_name: tpu-sampler
             context: .
             dockerfile: src/server/Dockerfile.tpu_sampler
@@ -82,6 +87,7 @@ jobs:
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

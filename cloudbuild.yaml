@@ -13,6 +13,7 @@
 substitutions:
   _IMAGE: '' # Fully-qualified repository, e.g. gcr.io/my-project/open-rl-api-server
   _DOCKERFILE: '' # Path to the Dockerfile, relative to the repo root
+  _TARGET: '' # Optional multi-stage build target (empty builds the final stage)
   _TAG: '' # Immutable tag for this build
   _CONTEXT: '.' # Build context directory ('.' for Python images, 'scheduler/controller' for scheduler)
 
@@ -43,6 +44,7 @@ steps:
       - buildx
       - build
       - --file=${_DOCKERFILE}
+      - --target=${_TARGET}
       # The API server reports this tag as its version.
       - --build-arg=OPEN_RL_VERSION=${_TAG}
       - --tag=${_IMAGE}:${_TAG}
