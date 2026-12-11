@@ -97,18 +97,21 @@ def run_gsm8k(name: str, *, mode: str = "lora", **metadata: str) -> list[dict[st
       captured.update(MODEL_ID_RE.findall(record.getMessage()))
 
   tracker = ModelIdTracker()
-  logging.getLogger().addHandler(tracker)
+  sdk_logger = logging.getLogger("tinker")
+  sdk_logger.addHandler(tracker)
   prev_key = os.environ.get("TINKER_API_KEY")
   os.environ.setdefault("TINKER_API_KEY", "tml-dummy-key")
   try:
     with scoped_tags(build_tags(mode=mode, recipe="rl", **metadata)):
       asyncio.run(run())
   finally:
-    logging.getLogger().removeHandler(tracker)
+    sdk_logger.removeHandler(tracker)
     if prev_key is None:
       os.environ.pop("TINKER_API_KEY", None)
+    if (log_file := log_dir / "logs.log").exists():
+      captured.update(MODEL_ID_RE.findall(log_file.read_text(errors="replace")))
     if (ckpt := log_dir / "checkpoints.jsonl").exists():
-      captured.update(re.findall(r"tinker://([a-f0-9-]+)/", ckpt.read_text()))
+      captured.update(re.findall(r"tinker://([a-z0-9-]+(?::train:\d+)?)/", ckpt.read_text()))
     for mid in sorted(captured):
       delete_model(mid)
 
@@ -144,9 +147,11 @@ def check_gsm8k(mode: str) -> None:
     assert min(gn) > 1e-4, f"{label}: zero/frozen grad_norm {min(gn):.5f}"
   assert min(ent) >= 0.05 and max(ent) <= 2.5, f"{label}: entropy [{min(ent):.3f}, {max(ent):.3f}] outside [0.05, 2.5]"
 
+  eval_every = int(os.getenv("EVAL_EVERY", str(max(steps(), 1))))
   evals = [r for r in rows if "test/env/all/correct" in r]
   ev_s = ""
-  if len(evals) >= 2:
+  if eval_every > 0:
+    assert len(evals) >= 2, f"{label}: expected >= 2 held-out eval rows, got {len(evals)}"
     c0, c1 = float(evals[0]["test/env/all/correct"]), float(evals[-1]["test/env/all/correct"])
     f0, f1 = float(evals[0]["test/env/all/format"]), float(evals[-1]["test/env/all/format"])
     assert all(math.isfinite(x) for x in (c0, c1, f0, f1)), f"{label}: non-finite eval metrics"
