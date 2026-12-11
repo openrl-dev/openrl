@@ -127,9 +127,22 @@ TPU workers run only in scheduler mode on Kubernetes. The API server refuses a
 model that puts either worker of a full fine-tuning job on `tpu` unless
 `openrl.exclusive=true`, since TPU workers cannot be parked by the time slicer,
 and a `tpu` trainer with the `automodel` trainer backend. A full fine-tuning
-model with a `tpu` sampler always syncs weights with `openrl.weight_sync=full`:
-the TPU sampler reloads the whole checkpoint, since sparse deltas cannot patch
-its transposed weights. A job's own trainer image can run on TPU if it includes
+model with a `tpu` sampler or a `torchtitan` trainer always syncs weights with
+`openrl.weight_sync=full`: the TPU sampler reloads the whole checkpoint, since
+sparse deltas cannot patch its transposed weights.
+
+For models larger than one chip on a single TPU host, full fine-tuning runs on
+the TorchTitan trainer backend (`openrl.trainer_backend=torchtitan`,
+`openrl.trainer_device_count=<N>` with `N > 1`, `openrl.exclusive=true`, dense
+Qwen3 sizes `0.6B`/`1.7B`/`4B`/`8B`/`14B`/`32B`), paired with a tensor-parallel
+vLLM sampler (`openrl.sampler_device_count=<N>`). Both `trainer_device_count`
+and `sampler_device_count` must match the exact chip count of an enrolled TPU
+node shape. Multi-chip LoRA is refused on TPU (`openrl.trainer_backend=torchtitan`
+and `openrl.sampler_device_count > 1` on TPU support full fine-tuning only).
+Per-block `torch.compile` in TorchTitan is off by default; set
+`OPEN_RL_TORCHTITAN_COMPILE=1` in the TPU worker ConfigMap to opt in.
+
+A job's own trainer image can run on TPU if it includes
 `torch_tpu`. The TPU trainer image sets torch_tpu's fused eager mode
 (`TORCH_TPU_DEFER_AND_FUSE=1`), which runs a training step about twice as fast
 as the default op-by-op mode and can be overridden via the TPU worker ConfigMap.
@@ -151,8 +164,9 @@ In scheduler mode these variables on the API server set up the worker pods:
 
 | Env var | Default | What it does |
 | --- | --- | --- |
-| `OPEN_RL_TPU_TRAINER_IMAGE` | `ghcr.io/openrl-dev/openrl/tpu-trainer:latest` | Image for TPU trainer pods, built from `src/server/Dockerfile.tpu`. `k8s/deploy/base` pins it through the `open-rl-images` ConfigMap. |
-| `OPEN_RL_TPU_SAMPLER_IMAGE` | `ghcr.io/openrl-dev/openrl/tpu-sampler:latest` | Image for TPU sampler pods, built from `src/server/Dockerfile.tpu_sampler`, for both LoRA and full fine-tuning. Pinned by `k8s/deploy/base`. |
+| `OPEN_RL_TPU_TRAINER_IMAGE` | `ghcr.io/openrl-dev/openrl/tpu-trainer:latest` | Image for single-chip TPU trainer pods, built from `src/server/Dockerfile.tpu` (`--target trainer`). `k8s/deploy/base` pins it through the `open-rl-images` ConfigMap. |
+| `OPEN_RL_TORCHTITAN_IMAGE` | `ghcr.io/openrl-dev/openrl/tpu-torchtitan-trainer:latest` | Image for multi-chip TPU full fine-tuning trainer pods (`openrl.trainer_backend=torchtitan`), built from `src/server/Dockerfile.tpu` (`--target torchtitan`). Pinned by `k8s/deploy/base`. |
+| `OPEN_RL_TPU_SAMPLER_IMAGE` | `ghcr.io/openrl-dev/openrl/tpu-sampler:latest` | Image for TPU sampler pods (single-chip or tensor-parallel), built from `src/server/Dockerfile.tpu_sampler`, for both LoRA and full fine-tuning. Pinned by `k8s/deploy/base`. |
 | `OPEN_RL_GPU_WORKER_ENV_CONFIGMAP` | unset | ConfigMap whose entries become env vars on GPU worker pods. |
 | `OPEN_RL_TPU_WORKER_ENV_CONFIGMAP` | unset | ConfigMap whose entries become env vars on TPU worker pods: `VLLM_MAX_MODEL_LEN`, `VLLM_MAX_NUM_SEQS`, `OPEN_RL_TRAIN_TOKEN_BUDGET` and `VLLM_GPU_MEMORY_UTILIZATION` are the usual ones. Pods read it when they are created. |
 

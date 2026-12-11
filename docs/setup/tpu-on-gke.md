@@ -13,8 +13,9 @@ What runs on TPU:
 
 | Job | Runs on TPU | Notes |
 | --- | --- | --- |
-| LoRA, shared or exclusive | yes | Several LoRA jobs on one base model share a trainer and a sampler, as on GPU. |
-| Full fine-tuning | with `openrl.exclusive=true` only | No time slicer exists for TPU, so the trainer and sampler each take a node of their own; `openrl.weight_sync` is forced to `full` and the sampler reloads the full checkpoint after every step. |
+| LoRA, shared or exclusive | single-chip only | Several LoRA jobs on one base model share a trainer and a sampler, as on GPU. Multi-chip LoRA is not supported on TPU yet. |
+| Full fine-tuning (single-chip) | with `openrl.exclusive=true` only | No time slicer exists for TPU, so the trainer and sampler each take a node of their own; `openrl.weight_sync` is forced to `full` and the sampler reloads the full checkpoint after every step. |
+| Full fine-tuning (multi-chip, single-host) | with `openrl.exclusive=true` + `openrl.trainer_backend=torchtitan` | Shards dense Qwen3 (`0.6B`/`1.7B`/`4B`/`8B`/`14B`/`32B`) across one host's chips (`openrl.trainer_device_count=<N>`) and samples with vLLM tensor parallelism (`openrl.sampler_device_count=<N>`). |
 
 ## What the cluster needs
 
@@ -22,13 +23,15 @@ What runs on TPU:
 | --- | --- | --- |
 | GKE version | `1.35` or newer | Matches [GKE Setup Guide](gke-setup.md) (`resource.k8s.io/v1` APIs used by the OpenRL scheduler). |
 | CPU node pool | `e2-standard-4` | API server, scheduler, Redis, sampling pool dispatchers, client jobs. |
-| TPU node pool | `ct6e-standard-1t` (v6e), one node per worker | A LoRA job needs two nodes (trainer and sampler); an exclusive FFT job needs two more. |
+| TPU node pool | `ct6e-standard-1t` (single-chip) or `ct6e-standard-4t` / `ct6e-standard-8t` (multi-chip FFT), one node per worker | A LoRA job needs two single-chip nodes (trainer and sampler); a multi-chip FFT job needs one matching-size node for its trainer and one for its sampler. |
 | Shared storage | `1Ti standard-rwx` Filestore PVC | Adapter snapshots, FFT checkpoints, compile caches, and the Hugging Face cache. Same as the GPU setup. |
 
 Each TPU worker takes a whole node: GKE's TPU device plugin grants all chips on
-a node to a pod, and OpenRL currently uses one chip per worker (an FFT model
-must fit one chip's HBM). Using a one-chip host (`ct6e-standard-1t`) avoids
-leaving extra chips idle.
+a node to a pod. For single-chip workers, using a one-chip host
+(`ct6e-standard-1t`) avoids leaving extra chips idle. For multi-chip workers
+(`openrl.trainer_device_count > 1` or `openrl.sampler_device_count > 1`), the
+scheduler requires an exact chip-count match (for example, `devices=4` lands on
+a 4-chip `ct6e-standard-4t` node and will not claim an 8-chip node).
 
 ## 1. Create the TPU node pool
 
@@ -118,6 +121,19 @@ both accelerator tags automatically for TPU suites:
 
 ```bash
 ./tests/e2e/run.sh test --namespace openrl-system --suite tpu
+```
+
+### Multi-chip full fine-tuning (single host)
+
+To full fine-tune a larger dense Qwen3 model (such as `Qwen/Qwen3-8B-Base`)
+across the 4 chips of a `ct6e-standard-4t` node and sample it with 4-way tensor
+parallelism on a second `ct6e-standard-4t` node, pass `trainer_backend=torchtitan`
+and the per-role device counts in `TINKER_TAGS` (or `user_metadata`):
+
+```bash
+export TINKER_TAGS="openrl.exclusive=true,openrl.trainer_backend=torchtitan,openrl.trainer_device_count=4,openrl.sampler_device_count=4"
+uv run --extra cpu python scripts/run_training_e2e.py scenario=fft-gsm8k-rl \
+  base_model=Qwen/Qwen3-8B-Base base_url=http://127.0.0.1:23500 accelerator=tpu steps=10
 ```
 
 The first `create_model` creates a trainer Workload and Pod, and the first
