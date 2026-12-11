@@ -23,7 +23,7 @@ Flags:
   --context CTX        kubectl context (default: current-context)
   --registry REG       Docker registry (default: <region>-docker.pkg.dev/<proj>/open-rl)
   --namespace NS       Isolated namespace (default: e2e-dev)
-  --overlay NAME       lora | fft | base (auto-set to fft for --suite fft/full)
+  --overlay NAME       lora | fft | base (auto-set to fft for --suite fft/tpu-full/full)
   --suite NAME         gpu | tpu | fft | tpu-full | full
   --ci                 Fresh ephemeral namespace, --build --deploy, teardown on exit
   --components LIST    Comma-separated images (default: api-server,server)
@@ -59,7 +59,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ $OVERLAY_EXPLICIT -eq 0 && ( "$SUITE" == "fft" || "$SUITE" == "full" ) ]] && OVERLAY="fft"
+[[ $OVERLAY_EXPLICIT -eq 0 && ( "$SUITE" == "fft" || "$SUITE" == "tpu-full" || "$SUITE" == "full" ) ]] && OVERLAY="fft"
 [[ "$OVERLAY" =~ ^(lora|fft|base)$ ]] || { echo "Invalid --overlay '$OVERLAY'" >&2; exit 2; }
 if [[ $CI_MODE -eq 1 ]]; then
   DO_BUILD=1; DO_DEPLOY=1
