@@ -10,6 +10,7 @@ import traceback
 import uuid
 from collections import defaultdict
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -17,7 +18,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.utils import is_body_allowed_for_status_code
 from opentelemetry import propagate, trace
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
@@ -29,11 +30,13 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from server import openrl_status, proto_codec
 from server import telemetry as run_records
 from server.accelerators import Accelerator, check_supported, parse_accelerator
+from server.checkpoints import Checkpoint, checkpoint_dir, list_checkpoints_for_model, stream_checkpoint_archive
 from server.lora_snapshots import snapshot_name, snapshot_root
 from server.model_metadata import (
   TrainingModelMetadata,
   WeightSyncConfig,
   get_model_metadata,
+  list_model_metadata,
   persist_model_metadata,
   pool_name,
 )
@@ -476,6 +479,43 @@ class LoadWeightsRequest(BaseModel):
 
 class WeightsInfoRequest(BaseModel):
   tinker_path: str
+
+
+class Cursor(BaseModel):
+  """tinker.types.Cursor: pagination info for a list response."""
+
+  offset: int
+  limit: int
+  total_count: int
+
+
+class TrainingRun(BaseModel):
+  """tinker.types.TrainingRun."""
+
+  training_run_id: str
+  base_model: str
+  model_owner: str = ""
+  is_lora: bool
+  corrupted: bool = False
+  lora_rank: int | None = None
+  last_request_time: datetime
+  last_checkpoint: Checkpoint | None = None
+  last_sampler_checkpoint: Checkpoint | None = None
+  user_metadata: dict[str, str] | None = None
+
+
+class TrainingRunsResponse(BaseModel):
+  """tinker.types.TrainingRunsResponse."""
+
+  training_runs: list[TrainingRun]
+  cursor: Cursor
+
+
+class CheckpointsListResponse(BaseModel):
+  """tinker.types.CheckpointsListResponse."""
+
+  checkpoints: list[Checkpoint]
+  cursor: Cursor | None = None
 
 
 class CreateSamplingSessionRequest(BaseModel):
@@ -1339,6 +1379,82 @@ async def get_info(req: GetInfoRequest):
     "type": "get_info",
   }
   return result
+
+
+async def _training_run(model_id: str, meta: TrainingModelMetadata) -> TrainingRun:
+  checkpoints = await list_checkpoints_for_model(state, model_id)
+  last_training = next((c for c in checkpoints if c.checkpoint_type == "training"), None)
+  last_sampler = next((c for c in checkpoints if c.checkpoint_type == "sampler"), None)
+  return TrainingRun(
+    training_run_id=model_id,
+    base_model=meta.base_model,
+    is_lora=meta.fine_tuning_type == "lora",
+    lora_rank=meta.lora_config.rank if meta.fine_tuning_type == "lora" else None,
+    last_request_time=datetime.fromtimestamp(meta.created_at, tz=UTC),
+    last_checkpoint=last_training,
+    last_sampler_checkpoint=last_sampler,
+  )
+
+
+@app.get("/api/v1/training_runs")
+async def list_training_runs(limit: int = 20, offset: int = 0) -> TrainingRunsResponse:
+  """RestClient.list_training_runs(). access_scope and project_id are accepted by the
+  SDK but unused here: OpenRL has no auth or projects yet, so every run is visible."""
+  by_model = await list_model_metadata(state)
+  all_runs = await asyncio.gather(*(_training_run(model_id, meta) for model_id, meta in by_model.items()))
+  all_runs = sorted(all_runs, key=lambda r: r.last_request_time, reverse=True)
+  page = all_runs[offset : offset + limit]
+  return TrainingRunsResponse(training_runs=page, cursor=Cursor(offset=offset, limit=limit, total_count=len(all_runs)))
+
+
+@app.get("/api/v1/training_runs/{training_run_id}")
+async def get_training_run(training_run_id: str) -> TrainingRun:
+  """RestClient.get_training_run()."""
+  meta = await get_model_metadata(state, training_run_id)
+  if meta is None:
+    raise HTTPException(status_code=404, detail=f"No training run {training_run_id}")
+  return await _training_run(training_run_id, meta)
+
+
+@app.get("/api/v1/training_runs/{training_run_id}/checkpoints")
+async def list_run_checkpoints(training_run_id: str) -> CheckpointsListResponse:
+  """RestClient.list_checkpoints() / client.weights.list()."""
+  if await get_model_metadata(state, training_run_id) is None:
+    raise HTTPException(status_code=404, detail=f"No training run {training_run_id}")
+  return CheckpointsListResponse(checkpoints=await list_checkpoints_for_model(state, training_run_id))
+
+
+@app.get("/api/v1/checkpoints")
+async def list_user_checkpoints(limit: int = 100, offset: int = 0) -> CheckpointsListResponse:
+  """RestClient.list_user_checkpoints(). Every checkpoint across every run: OpenRL has
+  no auth, so "the current user's checkpoints" is everyone's."""
+  all_checkpoints: list[Checkpoint] = []
+  for model_id in await list_model_metadata(state):
+    all_checkpoints += await list_checkpoints_for_model(state, model_id)
+  all_checkpoints.sort(key=lambda c: c.time, reverse=True)
+  page = all_checkpoints[offset : offset + limit]
+  return CheckpointsListResponse(checkpoints=page, cursor=Cursor(offset=offset, limit=limit, total_count=len(all_checkpoints)))
+
+
+@app.get("/api/v1/training_runs/{training_run_id}/checkpoints/{checkpoint_id:path}/archive")
+async def get_checkpoint_archive_url(training_run_id: str, checkpoint_id: str, request: Request) -> Response:
+  """RestClient.get_checkpoint_archive_url(). The SDK accepts either a 302 redirect to the
+  archive or 200 JSON {"url", "expires"}; a 302 to our own unauthenticated download route
+  is enough since OpenRL has no auth and no separate blob storage to sign a URL for."""
+  if checkpoint_dir(training_run_id, checkpoint_id) is None:
+    raise HTTPException(status_code=404, detail=f"No checkpoint {checkpoint_id} for training run {training_run_id}")
+  location = str(request.url_for("download_checkpoint_archive", training_run_id=training_run_id, checkpoint_id=checkpoint_id))
+  return Response(status_code=302, headers={"Location": location})
+
+
+@app.get("/api/v1/training_runs/{training_run_id}/checkpoints/{checkpoint_id:path}/archive/download")
+async def download_checkpoint_archive(training_run_id: str, checkpoint_id: str) -> StreamingResponse:
+  """The target of get_checkpoint_archive_url's redirect. tinker fetches this with a plain
+  GET and no auth headers, so it must work standalone, not just via the redirect above."""
+  state_dir = checkpoint_dir(training_run_id, checkpoint_id)
+  if state_dir is None:
+    raise HTTPException(status_code=404, detail=f"No checkpoint {checkpoint_id} for training run {training_run_id}")
+  return StreamingResponse(stream_checkpoint_archive(state_dir), media_type="application/x-tar")
 
 
 @app.post("/api/v1/retrieve_future")
