@@ -19,6 +19,9 @@ class Datum(BaseModel):
 
   model_input: list[int]
   loss_fn_inputs: dict[str, TensorData]
+  loss_fn_input_spans: list[dict[str, Any]] | None = None
+  topk_sequence_id: str | None = None
+  topk_offset: int = 0
 
   @model_validator(mode="before")
   @classmethod
@@ -59,7 +62,14 @@ class Datum(BaseModel):
         loss_fn_inputs[key] = {"data": value}
       else:
         loss_fn_inputs[key] = value
-    return {"model_input": tokens, "loss_fn_inputs": loss_fn_inputs}
+    out: dict[str, Any] = {"model_input": tokens, "loss_fn_inputs": loss_fn_inputs}
+    if "loss_fn_input_spans" in raw:
+      out["loss_fn_input_spans"] = raw["loss_fn_input_spans"]
+    if "topk_sequence_id" in raw:
+      out["topk_sequence_id"] = raw["topk_sequence_id"]
+    if "topk_offset" in raw:
+      out["topk_offset"] = raw["topk_offset"]
+    return out
 
 
 class LoraConfig(BaseModel):
