@@ -10,6 +10,7 @@ import traceback
 import uuid
 from collections import defaultdict
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -34,6 +35,7 @@ from server.model_metadata import (
   TrainingModelMetadata,
   WeightSyncConfig,
   get_model_metadata,
+  list_model_metadata,
   persist_model_metadata,
   pool_name,
 )
@@ -476,6 +478,37 @@ class LoadWeightsRequest(BaseModel):
 
 class WeightsInfoRequest(BaseModel):
   tinker_path: str
+
+
+class Cursor(BaseModel):
+  """tinker.types.Cursor: pagination info for a list response."""
+
+  offset: int
+  limit: int
+  total_count: int
+
+
+class TrainingRun(BaseModel):
+  """tinker.types.TrainingRun. last_checkpoint / last_sampler_checkpoint are left
+  None here; populating them needs checkpoint discovery, added separately."""
+
+  training_run_id: str
+  base_model: str
+  model_owner: str = ""
+  is_lora: bool
+  corrupted: bool = False
+  lora_rank: int | None = None
+  last_request_time: datetime
+  last_checkpoint: None = None
+  last_sampler_checkpoint: None = None
+  user_metadata: dict[str, str] | None = None
+
+
+class TrainingRunsResponse(BaseModel):
+  """tinker.types.TrainingRunsResponse."""
+
+  training_runs: list[TrainingRun]
+  cursor: Cursor
 
 
 class CreateSamplingSessionRequest(BaseModel):
@@ -1339,6 +1372,35 @@ async def get_info(req: GetInfoRequest):
     "type": "get_info",
   }
   return result
+
+
+def _training_run(model_id: str, meta: TrainingModelMetadata) -> TrainingRun:
+  return TrainingRun(
+    training_run_id=model_id,
+    base_model=meta.base_model,
+    is_lora=meta.fine_tuning_type == "lora",
+    lora_rank=meta.lora_config.rank if meta.fine_tuning_type == "lora" else None,
+    last_request_time=datetime.fromtimestamp(meta.created_at, tz=UTC),
+  )
+
+
+@app.get("/api/v1/training_runs")
+async def list_training_runs(limit: int = 20, offset: int = 0) -> TrainingRunsResponse:
+  """RestClient.list_training_runs(). access_scope and project_id are accepted by the
+  SDK but unused here: OpenRL has no auth or projects yet, so every run is visible."""
+  all_runs = [_training_run(model_id, meta) for model_id, meta in (await list_model_metadata(state)).items()]
+  all_runs.sort(key=lambda r: r.last_request_time, reverse=True)
+  page = all_runs[offset : offset + limit]
+  return TrainingRunsResponse(training_runs=page, cursor=Cursor(offset=offset, limit=limit, total_count=len(all_runs)))
+
+
+@app.get("/api/v1/training_runs/{training_run_id}")
+async def get_training_run(training_run_id: str) -> TrainingRun:
+  """RestClient.get_training_run()."""
+  meta = await get_model_metadata(state, training_run_id)
+  if meta is None:
+    raise HTTPException(status_code=404, detail=f"No training run {training_run_id}")
+  return _training_run(training_run_id, meta)
 
 
 @app.post("/api/v1/retrieve_future")
