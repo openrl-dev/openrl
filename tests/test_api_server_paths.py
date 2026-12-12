@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from server import api_server
+from server import api_server, checkpoints
 from server.store import InMemoryStateStore, InMemoryStore
 from server.worker_manager import LocalWorkerManager
 from tests.test_session_lifecycle import RuntimeManager
@@ -25,6 +25,9 @@ class ApiServerTest(unittest.TestCase):
 
   def post(self, path: str, body: dict, **kwargs):
     return self.client.post(f"/api/v1/{path}", json=body, **kwargs)
+
+  def get(self, path: str, **kwargs):
+    return self.client.get(f"/api/v1/{path}", **kwargs)
 
   def post_bytes(self, path: str, body: bytes, media_type: str):
     return self.client.post(f"/api/v1/{path}", content=body, headers={"Content-Type": media_type})
@@ -930,6 +933,101 @@ class TrainerBackendTest(ApiServerTest):
     lora_fp8 = self.post("create_model", {"base_model": "m", "user_metadata": {"openrl.sampler_dtype": "fp8"}})
     self.assertEqual(lora_fp8.status_code, 400)
     self.assertIn("LoRA", lora_fp8.json()["error"])
+
+
+class TrainingRunsTest(ApiServerTest):
+  def put_model(self, model_id: str, base_model: str, fine_tuning_type: str = "lora", rank: int = 16, created_at: float = 0.0) -> None:
+    meta = json.dumps({"base_model": base_model, "fine_tuning_type": fine_tuning_type, "lora_config": {"rank": rank}, "created_at": created_at})
+    asyncio.run(api_server.state.set_value(f"open_rl:model_meta:{model_id}", meta))
+
+  def test_get_training_run_reports_lora_fields(self) -> None:
+    self.put_model("model-a", "google/gemma-4-e2b", rank=32, created_at=100.0)
+
+    run = self.get("training_runs/model-a").json()
+
+    self.assertEqual(run["training_run_id"], "model-a")
+    self.assertEqual(run["base_model"], "google/gemma-4-e2b")
+    self.assertTrue(run["is_lora"])
+    self.assertEqual(run["lora_rank"], 32)
+
+  def test_get_training_run_full_fine_tune_has_no_rank(self) -> None:
+    self.put_model("model-b", "Qwen/Qwen3-8B", fine_tuning_type="full")
+
+    run = self.get("training_runs/model-b").json()
+
+    self.assertFalse(run["is_lora"])
+    self.assertIsNone(run["lora_rank"])
+
+  def test_get_training_run_404_for_unknown_model(self) -> None:
+    resp = self.get("training_runs/model-missing")
+
+    self.assertEqual(resp.status_code, 404)
+
+  def test_list_training_runs_sorts_newest_first_and_paginates(self) -> None:
+    self.put_model("model-old", "base-a", created_at=1.0)
+    self.put_model("model-new", "base-b", created_at=2.0)
+
+    resp = self.get("training_runs", params={"limit": 1, "offset": 0}).json()
+
+    self.assertEqual([r["training_run_id"] for r in resp["training_runs"]], ["model-new"])
+    self.assertEqual(resp["cursor"], {"offset": 0, "limit": 1, "total_count": 2})
+
+    second_page = self.get("training_runs", params={"limit": 1, "offset": 1}).json()
+    self.assertEqual([r["training_run_id"] for r in second_page["training_runs"]], ["model-old"])
+
+
+class CheckpointListingTest(ApiServerTest):
+  def setUp(self) -> None:
+    super().setUp()
+    self.tmp_dir = self.enterContext(tempfile.TemporaryDirectory())
+    self.enterContext(patch.object(checkpoints, "TMP_DIR", self.tmp_dir))
+
+  def put_model(self, model_id: str, base_model: str, fine_tuning_type: str = "lora") -> None:
+    meta = json.dumps({"base_model": base_model, "fine_tuning_type": fine_tuning_type})
+    asyncio.run(api_server.state.set_value(f"open_rl:model_meta:{model_id}", meta))
+
+  def write_training_weights(self, model_id: str, name: str, base_model: str) -> None:
+    state_dir = os.path.join(self.tmp_dir, "checkpoints", model_id, "weights", name)
+    os.makedirs(state_dir, exist_ok=True)
+    with open(os.path.join(state_dir, "metadata.json"), "w") as f:
+      json.dump({"base_model": base_model}, f)
+
+  def test_list_run_checkpoints_404s_for_unknown_run(self) -> None:
+    resp = self.get("training_runs/model-missing/checkpoints")
+
+    self.assertEqual(resp.status_code, 404)
+
+  def test_list_run_checkpoints_returns_only_that_runs_checkpoints(self) -> None:
+    self.put_model("model-a", "base-a")
+    self.put_model("model-b", "base-b")
+    self.write_training_weights("model-a", "final", "base-a")
+    self.write_training_weights("model-b", "final", "base-b")
+
+    resp = self.get("training_runs/model-a/checkpoints").json()
+
+    self.assertEqual(len(resp["checkpoints"]), 1)
+    self.assertEqual(resp["checkpoints"][0]["tinker_path"], "tinker://model-a/weights/final")
+
+  def test_training_run_reports_its_last_checkpoint(self) -> None:
+    self.put_model("model-c", "base-c", fine_tuning_type="full")
+    self.write_training_weights("model-c", "final", "base-c")
+
+    run = self.get("training_runs/model-c").json()
+
+    self.assertIsNotNone(run["last_checkpoint"])
+    self.assertEqual(run["last_checkpoint"]["tinker_path"], "tinker://model-c/weights/final")
+    self.assertIsNone(run["last_sampler_checkpoint"])
+
+  def test_list_all_checkpoints_spans_every_run(self) -> None:
+    self.put_model("model-d", "base-d")
+    self.put_model("model-e", "base-e")
+    self.write_training_weights("model-d", "final", "base-d")
+    self.write_training_weights("model-e", "final", "base-e")
+
+    resp = self.get("checkpoints").json()
+
+    self.assertEqual({c["tinker_path"] for c in resp["checkpoints"]}, {"tinker://model-d/weights/final", "tinker://model-e/weights/final"})
+    self.assertEqual(resp["cursor"]["total_count"], 2)
 
 
 if __name__ == "__main__":
