@@ -194,6 +194,8 @@ Worker pods appear once a client creates a model. Inspect them and their GPU all
 kubectl -n openrl-system get workloads,resourceclaims,pods
 ```
 
+Kueue is not required for this setup. If you want cluster queueing and gang admission for multi-pod RL runs, see [Gang Scheduling with Kueue](kueue.md).
+
 ## 4. Port-Forward the API server
 
 To access the API server from your local machine:
