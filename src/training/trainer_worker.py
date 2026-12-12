@@ -233,6 +233,16 @@ class BaseTrainerWorker:
     default its bucketed size) and to its planned widths. Filler passes run
     with a zero loss scale and add nothing to the loss.
     """
+    off_policy_cfg = losses.parse_loss_config(loss_fn, loss_config)
+    has_old_logprobs = False
+    if loss_fn == "stable_reinforce" and data:
+      with_lp = ["logprobs" in datum.loss_fn_inputs for datum in data]
+      if any(with_lp) and not all(with_lp):
+        raise ValueError("All datums in a stable_reinforce request must consistently include or omit 'logprobs'")
+      has_old_logprobs = with_lp[0]
+      if not has_old_logprobs and (off_policy_cfg.uses_mis or off_policy_cfg.tis_rho_max is not None or off_policy_cfg.kl_coeff > 0.0):
+        raise ValueError("mis_rho_min, mis_rho_max, tis_rho_max, and kl_coeff require 'logprobs' in loss_fn_inputs")
+
     shard_count = self.shard_count()
     token_budget = self.train_token_budget(model)
     passes = self.plan_passes(data, token_budget)
@@ -241,25 +251,6 @@ class BaseTrainerWorker:
       sequences = sum(len(p.indices) for p in real_passes)
       print(f"[trainer] token budget per pass: {token_budget or 'one sequence'}; {sequences} sequences in {len(real_passes)} passes")
       self.last_token_budget = token_budget
-
-    if loss_fn == "ppo":
-      off_policy_cfg = losses.parse_off_policy_config(loss_config, allowed_extra_keys=losses._PPO_EXTRA_CONFIG_KEYS)
-      if off_policy_cfg.score_centering:
-        raise ValueError(
-          "loss_fn_config['score_centering'] is not supported with loss_fn='ppo'; use loss_fn='stable_reinforce' or 'importance_sampling'"
-        )
-      if off_policy_cfg.tis_rho_max is not None:
-        raise ValueError("loss_fn_config['tis_rho_max'] is not supported with loss_fn='ppo'; use loss_fn='stable_reinforce' or 'importance_sampling'")
-    elif loss_fn == "stable_reinforce":
-      off_policy_cfg = losses.parse_off_policy_config(
-        loss_config,
-        allowed_extra_keys=losses._STABLE_REINFORCE_EXTRA_CONFIG_KEYS,
-        default_score_centering=True,
-      )
-    elif loss_fn == "importance_sampling":
-      off_policy_cfg = losses.parse_off_policy_config(loss_config)
-    else:
-      off_policy_cfg = losses.OffPolicyConfig()
 
     total_loss = 0.0
     for training_pass in passes:
@@ -297,20 +288,16 @@ class BaseTrainerWorker:
           elementwise_loss = losses.cross_entropy_loss(target_logprobs, weights)
         case "stable_reinforce":
           advantages = self.pad_sequences([datum.loss_fn_inputs["advantages"].data for datum in batch_data], lengths, torch.float32, width=width)
-          real_data = training_pass.data
-          has_old_lp = bool(real_data) and all("logprobs" in datum.loss_fn_inputs for datum in real_data)
-          if not has_old_lp and any("logprobs" in datum.loss_fn_inputs for datum in real_data):
-            raise ValueError("All datums in a stable_reinforce batch must consistently include or omit 'logprobs'")
           old_logprobs = (
             self.pad_sequences([datum.loss_fn_inputs["logprobs"].data for datum in batch_data], lengths, torch.float32, width=width)
-            if has_old_lp
+            if has_old_logprobs
             else None
           )
           elementwise_loss = losses.stable_reinforce_loss(
             target_logprobs,
             weights,
             advantages,
-            loss_config,
+            off_policy_cfg,
             old_logprobs=old_logprobs,
             trainer_topk_logprobs=trainer_topk_logprobs,
             sampler_topk_logprobs=sampler_topk_logprobs,
@@ -323,7 +310,7 @@ class BaseTrainerWorker:
             weights,
             old_logprobs,
             advantages,
-            loss_config,
+            off_policy_cfg,
             trainer_topk_logprobs=trainer_topk_logprobs,
             sampler_topk_logprobs=sampler_topk_logprobs,
           )
@@ -335,7 +322,7 @@ class BaseTrainerWorker:
             weights,
             old_logprobs,
             advantages,
-            loss_config,
+            off_policy_cfg,
           )
         case _:
           raise NotImplementedError(f"Loss {loss_fn} not supported")

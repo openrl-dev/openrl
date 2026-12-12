@@ -143,6 +143,84 @@ class TestScoreCenteringMath(unittest.TestCase):
       losses.ppo_loss(t, w, t, w, {"score_centering": 1})
     with self.assertRaises(ValueError):
       losses.ppo_loss(t, w, t, w, {"tis_rho_max": 2.0})
+    with self.assertRaises(ValueError):
+      losses.parse_loss_config("ppo", losses.OffPolicyConfig(score_centering=True))
+    with self.assertRaises(ValueError):
+      losses.parse_loss_config("ppo", losses.OffPolicyConfig(tis_rho_max=2.0))
+
+  def test_kl_coeff_validation_rejects_negative_and_nonfinite(self) -> None:
+    t = torch.tensor([[-1.0]])
+    w = torch.ones((1, 1))
+    for bad in (-0.01, -1.0, float("nan"), float("inf"), -float("inf")):
+      with self.subTest(bad=bad):
+        with self.assertRaises(ValueError):
+          losses.parse_loss_config("stable_reinforce", {"kl_coeff": bad})
+        with self.assertRaises(ValueError):
+          losses.parse_loss_config("ppo", {"kl_coeff": bad})
+        with self.assertRaises(ValueError):
+          losses.stable_reinforce_loss(t, w, w, {"kl_coeff": bad, "score_centering": 0}, old_logprobs=t)
+        with self.assertRaises(ValueError):
+          losses.ppo_loss(t, w, t, w, {"kl_coeff": bad})
+
+    self.assertEqual(losses.parse_loss_config("stable_reinforce", {"kl_coeff": 0.0}).kl_coeff, 0.0)
+    self.assertEqual(losses.parse_loss_config("stable_reinforce", {"kl_coeff": 0.05}).kl_coeff, 0.05)
+    self.assertEqual(losses.parse_loss_config("ppo", {"kl_coeff": 0.02}).kl_coeff, 0.02)
+    with self.assertRaises(ValueError):
+      losses.parse_loss_config("importance_sampling", {"kl_coeff": 0.01})
+    with self.assertRaises(ValueError):
+      losses.parse_loss_config("importance_sampling", losses.OffPolicyConfig(kl_coeff=0.01))
+
+  def test_compute_mis_mask_merged_float_and_bool(self) -> None:
+    self.assertFalse(hasattr(losses, "_in_range"))
+    ratio = torch.tensor([0.2, 0.5, 1.5, 2.0, 2.5], requires_grad=True)
+    float_mask = losses.compute_mis_mask(ratio, rho_min=0.5, rho_max=2.0)
+    self.assertEqual(float_mask.dtype, ratio.dtype)
+    self.assertFalse(float_mask.requires_grad)
+    torch.testing.assert_close(float_mask, torch.tensor([0.0, 1.0, 1.0, 1.0, 0.0]))
+
+    bool_mask = losses.compute_mis_mask(ratio, rho_min=0.5, rho_max=2.0, dtype=torch.bool)
+    self.assertEqual(bool_mask.dtype, torch.bool)
+    self.assertEqual(bool_mask.tolist(), [False, True, True, True, False])
+
+  def test_shared_weighted_is_path_matches_between_stable_reinforce_and_importance_sampling(self) -> None:
+    old_lp = torch.tensor([[-1.0, -0.8]])
+    weights = torch.tensor([[1.0, 1.0]])
+    adv = torch.tensor([[1.5, -0.7]])
+    sampler_topk = torch.tensor([[[-0.4, -1.2], [-0.5, -1.1]]])
+
+    t1 = torch.tensor([[-0.9, -1.3]], requires_grad=True)
+    k1 = torch.tensor([[[-0.3, -1.4], [-0.6, -1.0]]], requires_grad=True)
+    loss_sr = losses.stable_reinforce_loss(
+      t1,
+      weights,
+      adv,
+      {"mis_rho_min": 0.4, "mis_rho_max": 2.0, "tis_rho_max": 1.5},
+      old_logprobs=old_lp,
+      trainer_topk_logprobs=k1,
+      sampler_topk_logprobs=sampler_topk,
+    )
+    loss_sr.sum().backward()
+
+    t2 = t1.detach().clone().requires_grad_(True)
+    k2 = k1.detach().clone().requires_grad_(True)
+    loss_is = losses.importance_sampling_loss(
+      t2,
+      weights,
+      old_lp,
+      adv,
+      {"mis_rho_min": 0.4, "mis_rho_max": 2.0, "tis_rho_max": 1.5, "score_centering": 1},
+      trainer_topk_logprobs=k2,
+      sampler_topk_logprobs=sampler_topk,
+    )
+    loss_is.sum().backward()
+
+    torch.testing.assert_close(loss_sr, loss_is)
+    torch.testing.assert_close(t1.grad, t2.grad)
+    torch.testing.assert_close(k1.grad, k2.grad)
+
+    # Defaults preserved: stable_reinforce defaults score_centering=True; importance_sampling defaults False.
+    self.assertTrue(losses.parse_loss_config("stable_reinforce", None).score_centering)
+    self.assertFalse(losses.parse_loss_config("importance_sampling", None).score_centering)
 
 
 class TestStableReinforceEndToEnd(unittest.TestCase):
@@ -281,6 +359,67 @@ class TestScoreCenteringTPUPadding(unittest.TestCase):
     data = [_topk_datum(3, include_logprobs=True), _topk_datum(4, include_logprobs=False), _topk_datum(5, include_logprobs=False)]
     with patch.object(BaseTrainerWorker, "shape_bucketing_enabled", return_value=True), self.assertRaises(ValueError):
       worker.forward_backward(model, data, loss_fn="stable_reinforce", loss_config={"score_centering": 0})
+
+  def test_stable_reinforce_rejects_mixed_logprobs_across_microbatches_and_shards(self) -> None:
+    torch.manual_seed(0)
+    model = _TinyLM(vocab_size=8, hidden_size=6)
+    data = [_topk_datum(3, include_logprobs=True), _topk_datum(4, include_logprobs=False)]
+
+    # Microbatching: budget=0 puts each datum in its own pass; must still reject before plan_passes.
+    with patch.dict(os.environ, {"OPEN_RL_DEVICE": "cpu", "OPEN_RL_TRAIN_TOKEN_BUDGET": "0"}):
+      worker = BaseTrainerWorker()
+      with patch.object(worker, "plan_passes", wraps=worker.plan_passes) as spy_plan:
+        with self.assertRaisesRegex(ValueError, "consistently include or omit 'logprobs'"):
+          worker.forward_backward(model, data, loss_fn="stable_reinforce", loss_config={"score_centering": 0})
+        self.assertEqual(spy_plan.call_count, 0)
+
+    # DP sharding: shard_count=2 would place datum 0 on rank 0 and datum 1 on rank 1; must reject before sharding.
+    with patch.dict(os.environ, {"OPEN_RL_DEVICE": "cpu"}):
+      worker = BaseTrainerWorker()
+      with (
+        patch.object(worker, "shard_count", return_value=2),
+        patch.object(worker, "shard_rank", return_value=0),
+        patch.object(worker, "plan_passes", wraps=worker.plan_passes) as spy_plan,
+      ):
+        with self.assertRaisesRegex(ValueError, "consistently include or omit 'logprobs'"):
+          worker.forward_backward(model, data, loss_fn="stable_reinforce", loss_config={"score_centering": 0})
+        self.assertEqual(spy_plan.call_count, 0)
+
+  def test_stable_reinforce_padding_only_aligned_rank_preserves_weighted_mode(self) -> None:
+    # With aligned_shapes=True and 1 datum across 2 ranks, rank 1 has real_rows=0 (only padding_datum()).
+    # Request-level logprobs detection must keep rank 1 in weighted mode so kl_coeff > 0 succeeds.
+    torch.manual_seed(0)
+    model = _TinyLM(vocab_size=8, hidden_size=6)
+    data = [_topk_datum(3, include_logprobs=True)]
+    with patch.dict(os.environ, {"OPEN_RL_DEVICE": "cpu"}):
+      worker = BaseTrainerWorker()
+    worker.aligned_shapes = True
+    with (
+      patch.object(worker, "shard_count", return_value=2),
+      patch.object(worker, "shard_rank", return_value=1),
+      patch.object(
+        worker, "shard_all_gather_object", side_effect=lambda x: [x, x] if isinstance(x, int) else [x, {0: {"logprobs": {"data": [0.0]}}}]
+      ),
+      patch.object(worker, "shard_all_reduce_sum", side_effect=lambda x: x),
+    ):
+      out = worker.forward_backward(model, data, loss_fn="stable_reinforce", loss_config={"kl_coeff": 0.01})
+    self.assertIn("metrics", out)
+
+  def test_off_policy_config_parsed_once_per_request_across_microbatches(self) -> None:
+    torch.manual_seed(0)
+    model = _TinyLM(vocab_size=8, hidden_size=6)
+    data = [_topk_datum(3, include_logprobs=True), _topk_datum(4, include_logprobs=True), _topk_datum(5, include_logprobs=True)]
+    cases = [
+      ("stable_reinforce", {"mis_rho_max": 3.0, "kl_coeff": 0.01}),
+      ("importance_sampling", {"mis_rho_max": 3.0, "score_centering": 1}),
+      ("ppo", {"clip_range": 0.2, "kl_coeff": 0.01, "mis_rho_max": 3.0}),
+    ]
+    for loss_fn, loss_config in cases:
+      with self.subTest(loss_fn=loss_fn), patch.dict(os.environ, {"OPEN_RL_DEVICE": "cpu", "OPEN_RL_TRAIN_TOKEN_BUDGET": "0"}):
+        worker = BaseTrainerWorker()
+        with patch.object(losses, "parse_off_policy_config", wraps=losses.parse_off_policy_config) as spy_parse:
+          worker.forward_backward(model, data, loss_fn=loss_fn, loss_config=loss_config)
+        self.assertEqual(spy_parse.call_count, 1)
 
 
 if __name__ == "__main__":
