@@ -89,6 +89,19 @@ class CheckpointDiscoveryTest(unittest.TestCase):
 
     self.assertEqual(result, [])
 
+  def test_a_partially_written_metadata_json_is_skipped_not_fatal(self) -> None:
+    # A listing can race a concurrent save that opens metadata.json in "w" mode and
+    # hasn't finished json.dump yet (or left a truncated file behind after a crash).
+    self.write_training_weights("model-f", "good", "base")
+    state_dir = os.path.join(self.tmp_dir, "checkpoints", "model-f", "partial")
+    os.makedirs(state_dir, exist_ok=True)
+    with open(os.path.join(state_dir, "metadata.json"), "w") as f:
+      f.write('{"base_model": "base"')  # truncated mid-write
+
+    result = asyncio.run(checkpoints.list_checkpoints_for_model(self.state, "model-f"))
+
+    self.assertEqual({c.checkpoint_id for c in result}, {"weights/good"})
+
 
 if __name__ == "__main__":
   unittest.main()

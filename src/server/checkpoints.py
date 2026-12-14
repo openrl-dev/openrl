@@ -40,8 +40,11 @@ def _checkpoint_base_model(state_dir: str) -> str | None:
   adapter_config.json (LoRA sampler snapshots, which have no metadata.json)."""
   metadata_path = os.path.join(state_dir, "metadata.json")
   if os.path.exists(metadata_path):
-    with open(metadata_path) as f:
-      saved = json.load(f)
+    try:
+      with open(metadata_path) as f:
+        saved = json.load(f)
+    except (OSError, json.JSONDecodeError):
+      return None
     return saved.get("base_model") if isinstance(saved, dict) else None
   adapter_config_path = os.path.join(state_dir, "adapter_config.json")
   if os.path.exists(adapter_config_path):
