@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
@@ -1292,7 +1292,7 @@ def _training_run(model_id: str, meta: TrainingModelMetadata) -> TrainingRun:
 
 
 @app.get("/api/v1/training_runs")
-async def list_training_runs(limit: int = 20, offset: int = 0) -> TrainingRunsResponse:
+async def list_training_runs(limit: Annotated[int, Query(ge=1, le=100)] = 20, offset: Annotated[int, Query(ge=0)] = 0) -> TrainingRunsResponse:
   """RestClient.list_training_runs(). access_scope and project_id are accepted by the
   SDK but unused here: OpenRL has no auth or projects yet, so every run is visible."""
   all_runs = [_training_run(model_id, meta) for model_id, meta in (await list_model_metadata(state)).items()]

@@ -894,6 +894,14 @@ class TrainingRunsTest(ApiServerTest):
     second_page = self.get("training_runs", params={"limit": 1, "offset": 1}).json()
     self.assertEqual([r["training_run_id"] for r in second_page["training_runs"]], ["model-old"])
 
+  def test_list_training_runs_rejects_out_of_range_pagination_params(self) -> None:
+    # Unvalidated negative values previously hit Python's negative-index slicing
+    # (all_runs[offset:offset+limit]) instead of failing with a clear 422.
+    self.assertEqual(self.get("training_runs", params={"limit": -1}).status_code, 422)
+    self.assertEqual(self.get("training_runs", params={"limit": 0}).status_code, 422)
+    self.assertEqual(self.get("training_runs", params={"limit": 101}).status_code, 422)
+    self.assertEqual(self.get("training_runs", params={"offset": -1}).status_code, 422)
+
 
 if __name__ == "__main__":
   unittest.main()
