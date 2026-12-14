@@ -114,6 +114,21 @@ async def list_checkpoints_for_model(state: StateStore, model_id: str) -> list[C
   return checkpoints
 
 
+def _under(base: str, *parts: str) -> str | None:
+  """os.path.join(base, *parts), or None if any part is absolute, contains a ".."
+  segment, or the joined path otherwise resolves outside base. checkpoint_id's tail
+  reaches here from an unauthenticated, path-typed route parameter (#291), so an
+  absolute or ".."-laden segment must not be able to escape TMP_DIR."""
+  for part in parts:
+    if not part or part == "." or os.path.isabs(part) or ".." in part.split("/"):
+      return None
+  real_base = os.path.realpath(base)
+  path = os.path.realpath(os.path.join(base, *parts))
+  if path == real_base or os.path.commonpath([real_base, path]) != real_base:
+    return None
+  return os.path.join(base, *parts)
+
+
 def checkpoint_dir(model_id: str, checkpoint_id: str) -> str | None:
   """A checkpoint's on-disk directory by its tinker checkpoint_id (e.g. "weights/final"
   or "sampler_weights/final"), without needing the LoRA sampler name index: the
@@ -122,12 +137,14 @@ def checkpoint_dir(model_id: str, checkpoint_id: str) -> str | None:
   if not name:
     return None
   if segment == "weights":
-    path = os.path.join(TMP_DIR, "checkpoints", model_id, "weights", name)
-    return path if os.path.isdir(path) else None
+    path = _under(TMP_DIR, "checkpoints", model_id, "weights", name)
+    return path if path is not None and os.path.isdir(path) else None
   if segment == "sampler_weights":
-    fft_dir = os.path.join(TMP_DIR, "sampler_full", model_id, "sampler_weights", name)
-    if os.path.isdir(fft_dir):
+    fft_dir = _under(TMP_DIR, "sampler_full", model_id, "sampler_weights", name)
+    if fft_dir is not None and os.path.isdir(fft_dir):
       return fft_dir
+    if _under(TMP_DIR, model_id) is None:
+      return None
     lora_dir = str(snapshot_root() / snapshot_name(f"tinker://{model_id}/sampler_weights/{name}"))
     return lora_dir if os.path.isdir(lora_dir) else None
   return None
@@ -172,6 +189,7 @@ def stream_checkpoint_archive(state_dir: str) -> Iterator[bytes]:
   through a pipe so a multi-GB FFT checkpoint is never held in memory at once."""
   root = _archive_root(state_dir)
   read_fd, write_fd = os.pipe()
+  failure: list[BaseException] = []
 
   def _write() -> None:
     try:
@@ -187,6 +205,8 @@ def stream_checkpoint_archive(state_dir: str) -> Iterator[bytes]:
             tar.addfile(info, f)
     except BrokenPipeError:
       pass
+    except BaseException as exc:
+      failure.append(exc)
 
   thread = threading.Thread(target=_write, daemon=True)
   thread.start()
@@ -196,3 +216,5 @@ def stream_checkpoint_archive(state_dir: str) -> Iterator[bytes]:
         yield chunk
   finally:
     thread.join()
+  if failure:
+    raise failure[0]

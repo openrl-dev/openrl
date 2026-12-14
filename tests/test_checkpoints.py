@@ -102,6 +102,16 @@ class CheckpointDiscoveryTest(unittest.TestCase):
     self.assertIsNone(checkpoints.checkpoint_dir("model-f", "weights/missing"))
     self.assertIsNone(checkpoints.checkpoint_dir("model-f", "not-a-real-segment"))
 
+  def test_checkpoint_dir_rejects_names_that_escape_the_checkpoint_directory(self) -> None:
+    # checkpoint_id reaches checkpoint_dir from an unauthenticated, path-typed route
+    # parameter (#291): an absolute or ".."-laden tail must not resolve outside TMP_DIR.
+    os.makedirs("/tmp/open-rl-escape-target", exist_ok=True)
+
+    self.assertIsNone(checkpoints.checkpoint_dir("model-f", "weights//tmp/open-rl-escape-target"))
+    self.assertIsNone(checkpoints.checkpoint_dir("model-f", "weights/../../escape"))
+    self.assertIsNone(checkpoints.checkpoint_dir("../escape", "weights/final"))
+    self.assertIsNone(checkpoints.checkpoint_dir("model-f", "sampler_weights//tmp/open-rl-escape-target"))
+
 
 class StreamCheckpointArchiveTest(unittest.TestCase):
   def test_tar_contains_only_plain_files_no_symlinks_or_hardlinks(self) -> None:
@@ -166,6 +176,14 @@ class StreamCheckpointArchiveTest(unittest.TestCase):
 
       with tarfile.open(fileobj=io.BytesIO(archive), mode="r") as tar:
         self.assertEqual(set(tar.getnames()), {"metadata.json", "config.json"})
+
+  def test_a_writer_failure_raises_instead_of_yielding_a_truncated_archive(self) -> None:
+    with tempfile.TemporaryDirectory() as state_dir:
+      with open(os.path.join(state_dir, "metadata.json"), "w") as f:
+        f.write('{"base_model": "base"}')
+
+      with patch("tarfile.open", side_effect=OSError("disk gone")), self.assertRaises(OSError):
+        b"".join(checkpoints.stream_checkpoint_archive(state_dir))
 
 
 if __name__ == "__main__":
