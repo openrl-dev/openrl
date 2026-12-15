@@ -93,7 +93,7 @@ class CheckpointDiscoveryTest(unittest.TestCase):
     # A listing can race a concurrent save that opens metadata.json in "w" mode and
     # hasn't finished json.dump yet (or left a truncated file behind after a crash).
     self.write_training_weights("model-f", "good", "base")
-    state_dir = os.path.join(self.tmp_dir, "checkpoints", "model-f", "partial")
+    state_dir = os.path.join(self.tmp_dir, "checkpoints", "model-f", "weights", "partial")
     os.makedirs(state_dir, exist_ok=True)
     with open(os.path.join(state_dir, "metadata.json"), "w") as f:
       f.write('{"base_model": "base"')  # truncated mid-write
