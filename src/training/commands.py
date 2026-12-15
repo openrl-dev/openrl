@@ -138,22 +138,13 @@ def parse_command(raw: dict[str, Any]) -> TrainingCommand:
 
 
 def wire(command: Command) -> dict[str, Any]:
-  raw = command.model_dump(mode="json")
-  envelope = {key: raw.pop(key) for key in ("op", "request_id", "model_id", "trace_context")}
+  # Omit default optional fields on Sample so older workers with extra="forbid" stay compatible during rolling upgrades.
+  raw = command.model_dump(mode="json", exclude_defaults=isinstance(command, Sample))
+  envelope = {key: raw.pop(key, getattr(command, key)) for key in ("op", "request_id", "model_id", "trace_context")}
   if isinstance(command, (CreateModelFromState, LoadWeights)) and raw.get("full_config") is None:
     raw.pop("full_config", None)
   if isinstance(command, ForwardBackward):
     # Older workers flatten Tinker chunks themselves.
     for datum in raw["data"]:
       datum["model_input"] = {"chunks": [{"tokens": datum["model_input"]}]}
-  elif isinstance(command, Sample):
-    # Omit new optional fields when at defaults so older workers with extra="forbid" stay compatible during rolling upgrades.
-    if raw.get("top_p") == 1.0:
-      raw.pop("top_p", None)
-    if raw.get("top_k") == -1:
-      raw.pop("top_k", None)
-    if raw.get("topk_sample_logprobs") == 0:
-      raw.pop("topk_sample_logprobs", None)
-    if not raw.get("record_stability_info"):
-      raw.pop("record_stability_info", None)
   return {**envelope, "payload": raw}

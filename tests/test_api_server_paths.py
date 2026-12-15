@@ -398,9 +398,9 @@ class InputBoundaryTest(ApiServerTest):
           "asample", {"model_id": "base", "prompt": {"chunks": [{"tokens": [1]}]}, "sampling_params": {"temperature": value, "max_tokens": value}}
         )
         self.assertEqual(response.status_code, 200)
-        queued = self.queued()[0]["payload"]
-        self.assertEqual(queued["temperature"], 1.0 if value is None else 0)
-        self.assertEqual(queued["max_tokens"], 20 if value is None else 0)
+        queued = commands.parse_command(self.queued()[0])
+        self.assertEqual(queued.temperature, 1.0 if value is None else 0)
+        self.assertEqual(queued.max_tokens, 20 if value is None else 0)
 
 
 class RestoreRoutingTest(ApiServerTest):

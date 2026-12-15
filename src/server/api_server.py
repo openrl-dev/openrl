@@ -39,8 +39,9 @@ from server.model_metadata import (
 )
 from server.observability.router import router
 from server.sampling_dispatcher import SAMPLE_DEADLINE_SECONDS
-from server.sampling_store import SamplingStore, decode_topk_rows, topk_redis_url
+from server.sampling_store import SamplingStore, decode_topk_rows
 from server.session_registry import SessionRegistry
+from server.stability_store import STABILITY_REDIS_URL_ENV, stability_redis_url
 from server.store import get_state_store, get_store
 from server.vllm_options import MAX_TOPK_SAMPLE_LOGPROBS, max_topk_sample_logprobs, split_stop
 from server.worker_manager import LocalWorkerManager, WorkerManager, create_worker_manager, default_metadata, owner_id, owner_of, runtime_of
@@ -1652,10 +1653,10 @@ async def accept_pool_sample(req: AsampleRequest, prompt: list[int]) -> str:
       raise HTTPException(status_code=400, detail=f"No saved LoRA sampler weights for {ref}")
   pool = meta.pool(lookup_id)
 
-  if req.record_stability_info and not topk_redis_url():
+  if req.record_stability_info and not stability_redis_url():
     raise HTTPException(
       status_code=400,
-      detail="record_stability_info requires OPEN_RL_TOPK_REDIS_URL to be configured",
+      detail=f"record_stability_info requires {STABILITY_REDIS_URL_ENV} to be configured",
     )
   params = req.sampling_params
   stop, stop_token_ids = split_stop(params.stop)
@@ -1688,10 +1689,10 @@ async def asample(req: AsampleRequest):
   lookup_id = base_model_id or model_id
 
   if get_sampler_backend() == "torch":
-    if req.record_stability_info and os.getenv("REDIS_URL") and not topk_redis_url():
+    if req.record_stability_info and os.getenv("REDIS_URL") and not stability_redis_url():
       raise HTTPException(
         status_code=400,
-        detail="record_stability_info requires OPEN_RL_TOPK_REDIS_URL to be configured",
+        detail=f"record_stability_info requires {STABILITY_REDIS_URL_ENV} to be configured",
       )
     req_id = await enqueue(
       commands.Sample(

@@ -1,4 +1,4 @@
-"""Unit tests for the dedicated top-K stability cache, Tinker 0.41.0 provenance spans, and edge cases."""
+"""Unit tests for the dedicated top-K stability store, Tinker 0.41.0 provenance spans, and edge cases."""
 
 from __future__ import annotations
 
@@ -11,22 +11,25 @@ from unittest import mock
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from server import proto_codec, sampling_store
+from server import proto_codec
 from server.model_metadata import TrainingModelMetadata
 from server.proto import tinker_public_pb2 as pb
 from server.sampling_store import (
   SamplingStore,
   extract_topk_blobs_for_redis,
-  get_local_topk_blob,
   pack_topk_blob,
   pack_topk_rows,
-  put_local_topk_blob,
-  topk_cache_key,
   unpack_topk_b64,
   unpack_topk_blob,
-  validate_sequence_id,
 )
 from server.scheduler_worker_manager import dispatcher_body
+from server.stability_store import (
+  STABILITY_TTL_SECONDS,
+  InMemoryStabilityStore,
+  RedisStabilityStore,
+  stability_key,
+  validate_sequence_id,
+)
 from server.training_requests_processor import TrainingRequestsProcessor
 from server.worker_manager import worker_env
 from training import commands
@@ -45,18 +48,23 @@ class _FakeAsyncPipe:
   async def __aexit__(self, *args):
     return False
 
-  def set(self, key: str, value: bytes, ex: int | None = None) -> None:
-    self._ops.append(("set", key, value, ex))
+  def set(self, key: str, value: bytes, ex: int | None = None, nx: bool = False) -> None:
+    self._ops.append(("set", key, value, ex, nx))
 
   async def execute(self):
-    for _, key, value, ex in self._ops:
-      self._target[key] = (value, ex)
-    return [True] * len(self._ops)
+    results = []
+    for _, key, value, ex, nx in self._ops:
+      if nx and key in self._target:
+        results.append(False)
+        continue
+      self._target[key] = (value, ex, nx)
+      results.append(True)
+    return results
 
 
 class _FakeAsyncRedis:
   def __init__(self) -> None:
-    self.kv: dict[str, tuple[bytes, int | None]] = {}
+    self.kv: dict[str, tuple[bytes, int | None, bool]] = {}
     self.lists: dict[str, list[str]] = {}
 
   def pipeline(self, transaction: bool = False):
@@ -91,20 +99,16 @@ class _FakeSyncTopKRedis:
   def __init__(self, initial: dict[str, bytes]) -> None:
     self.store = dict(initial)
     self.mget_calls: list[list[str]] = []
-    self.delete_calls: list[list[str]] = []
 
   def mget(self, keys: list[str]) -> list[bytes | None]:
     self.mget_calls.append(list(keys))
     return [self.store.get(k) for k in keys]
 
-  def delete(self, *keys: str) -> int:
-    self.delete_calls.append(list(keys))
-    removed = 0
-    for k in keys:
-      if k in self.store:
-        del self.store[k]
-        removed += 1
-    return removed
+
+def _make_memory_store(blobs: dict[str, bytes]) -> InMemoryStabilityStore:
+  store = InMemoryStabilityStore()
+  asyncio.run(store.put(blobs))
+  return store
 
 
 class TestDedicatedTopKCacheIsolation(unittest.TestCase):
@@ -114,10 +118,11 @@ class TestDedicatedTopKCacheIsolation(unittest.TestCase):
       with self.assertRaises(ValueError):
         validate_sequence_id(bad)
 
-  def test_sampling_store_writes_only_to_dedicated_topk_redis(self) -> None:
+  def test_sampling_store_writes_only_to_dedicated_stability_store(self) -> None:
     control_redis = _FakeAsyncRedis()
     topk_redis = _FakeAsyncRedis()
-    store = SamplingStore(control_redis, topk_redis=topk_redis)
+    stability = RedisStabilityStore(async_client=topk_redis)
+    store = SamplingStore(control_redis, stability_store=stability)
 
     packed = pack_topk_rows([[(1, -0.2), (2, -1.5)]], k=2)
     result = {"type": "sample", "sequences": [{"tokens": [1], "logprobs": [-0.2], "stop_reason": "stop", **packed}]}
@@ -126,13 +131,21 @@ class TestDedicatedTopKCacheIsolation(unittest.TestCase):
     with mock.patch("server.sampling_store.sample_answered"):
       saved = asyncio.run(store.set_result(record, result))
     self.assertTrue(saved)
-    # Control-plane Redis must NOT hold top-K blobs; dedicated topk_redis MUST.
+    # Control-plane Redis must NOT hold top-K blobs; dedicated stability Redis MUST use SET NX EX.
     self.assertEqual(control_redis.kv, {})
-    self.assertIn(topk_cache_key("req-1:0"), topk_redis.kv)
+    key = stability_key("req-1:0")
+    self.assertIn(key, topk_redis.kv)
+    blob, ttl, nx = topk_redis.kv[key]
+    self.assertEqual(ttl, STABILITY_TTL_SECONDS)
+    self.assertTrue(nx)
+
+    # Second put for the same key preserves the original blob (NX semantics).
+    asyncio.run(stability.put([("req-1:0", b"other")]))
+    self.assertEqual(topk_redis.kv[key][0], blob)
 
   def test_sampling_store_refuses_when_topk_redis_unset(self) -> None:
     control_redis = _FakeAsyncRedis()
-    store = SamplingStore(control_redis, topk_redis=None)
+    store = SamplingStore(control_redis, stability_store=None)
     packed = pack_topk_rows([[(1, -0.2), (2, -1.5)]], k=2)
     result = {"type": "sample", "sequences": [{"tokens": [1], "logprobs": [-0.2], "stop_reason": "stop", **packed}]}
     record = {"pool": "p1", "request_id": "req-2", "entry_id": "1-0", "job": "j1", "record_stability_info": True}
@@ -142,7 +155,7 @@ class TestDedicatedTopKCacheIsolation(unittest.TestCase):
       with self.assertRaisesRegex(RuntimeError, "OPEN_RL_TOPK_REDIS_URL"):
         asyncio.run(store.set_result(record, result))
 
-  def test_worker_and_dispatcher_forward_topk_cache_env(self) -> None:
+  def test_worker_and_dispatcher_forward_topk_redis_url_only(self) -> None:
     env_vars = {
       "REDIS_URL": "redis://control:6379",
       "OPEN_RL_TOPK_REDIS_URL": "redis://topk-volatile:6379",
@@ -154,39 +167,47 @@ class TestDedicatedTopKCacheIsolation(unittest.TestCase):
     with mock.patch.dict(os.environ, env_vars, clear=False):
       w_env = worker_env(meta, "Qwen/Qwen3-8B", "rt-1", is_lora=True, role="trainer")
       self.assertEqual(w_env["OPEN_RL_TOPK_REDIS_URL"], "redis://topk-volatile:6379")
-      self.assertEqual(w_env["OPEN_RL_TOPK_CACHE_TTL_SECONDS"], "1800")
-      self.assertEqual(w_env["OPEN_RL_TOPK_MGET_BATCH_SIZE"], "32")
+      self.assertNotIn("OPEN_RL_TOPK_CACHE_TTL_SECONDS", w_env)
+      self.assertNotIn("OPEN_RL_TOPK_CACHE_DELETE_ON_CONSUME", w_env)
+      self.assertNotIn("OPEN_RL_TOPK_MGET_BATCH_SIZE", w_env)
 
       disp = dispatcher_body("pool-1", "owner-1")
       disp_env = {entry["name"]: entry.get("value") for entry in disp["spec"]["template"]["spec"]["containers"][0]["env"]}
       self.assertEqual(disp_env["OPEN_RL_TOPK_REDIS_URL"], "redis://topk-volatile:6379")
-      self.assertEqual(disp_env["OPEN_RL_TOPK_CACHE_TTL_SECONDS"], "1800")
+      self.assertNotIn("OPEN_RL_TOPK_CACHE_TTL_SECONDS", disp_env)
+      self.assertNotIn("OPEN_RL_TOPK_CACHE_DELETE_ON_CONSUME", disp_env)
+      self.assertNotIn("OPEN_RL_TOPK_MGET_BATCH_SIZE", disp_env)
 
-  def test_mget_batch_cap_and_delete_on_consume(self) -> None:
-    worker = BaseTrainerWorker()
-    worker.device = torch.device("cpu")
+  def test_redis_stability_store_mget_batch_cap_and_retains_entries_until_ttl(self) -> None:
     blob = pack_topk_blob(*unpack_topk_b64(pack_topk_rows([[(1, -0.1), (2, -1.0)]], k=2)))
-    initial = {topk_cache_key(f"s:{i}"): blob for i in range(5)}
+    initial = {stability_key(f"s:{i}"): blob for i in range(5)}
     fake_redis = _FakeSyncTopKRedis(initial)
-    worker._topk_redis = fake_redis
+    stability = RedisStabilityStore(sync_client=fake_redis, mget_batch_size=2)
+    worker = BaseTrainerWorker(stability_store=stability)
+    worker.device = torch.device("cpu")
 
-    with mock.patch.dict(
-      os.environ,
-      {"OPEN_RL_TOPK_REDIS_URL": "redis://fake:6379", "OPEN_RL_TOPK_MGET_BATCH_SIZE": "2", "OPEN_RL_TOPK_CACHE_DELETE_ON_CONSUME": "1"},
-      clear=False,
-    ):
-      loaded = worker._load_topk_blobs([f"s:{i}" for i in range(5)])
+    loaded = worker._load_topk_blobs([f"s:{i}" for i in range(5)])
     self.assertEqual(len(loaded), 5)
     self.assertEqual([len(c) for c in fake_redis.mget_calls], [2, 2, 1])
-    self.assertEqual(fake_redis.store, {})
+    # Entries remain readable until TTL expiry (no delete-on-consume).
+    self.assertEqual(len(fake_redis.store), 5)
 
-  def test_local_topk_cache_respects_byte_cap(self) -> None:
-    with mock.patch.object(sampling_store, "TOPK_CACHE_MAX_BYTES", 32):
-      put_local_topk_blob("cap:1", b"a" * 20)
-      put_local_topk_blob("cap:2", b"b" * 20)
-      self.assertIsNone(get_local_topk_blob("cap:1"))
-      self.assertEqual(get_local_topk_blob("cap:2", consume=True), b"b" * 20)
-      self.assertIsNone(get_local_topk_blob("cap:2"))
+  def test_in_memory_stability_store_respects_byte_cap_nx_and_ttl(self) -> None:
+    store = InMemoryStabilityStore(max_bytes=32)
+    asyncio.run(store.put([("cap:1", b"a" * 20)]))
+    asyncio.run(store.put([("cap:1", b"x" * 20)]))  # NX: ignored
+    self.assertEqual(store.get(["cap:1"]), {"cap:1": b"a" * 20})
+
+    asyncio.run(store.put([("cap:2", b"b" * 20)]))  # evicts cap:1
+    self.assertEqual(store.get(["cap:1", "cap:2"]), {"cap:2": b"b" * 20})
+    # Reading does not delete the entry.
+    self.assertEqual(store.get(["cap:2"]), {"cap:2": b"b" * 20})
+
+    # TTL expiry drops expired entries.
+    with mock.patch("server.stability_store.time.monotonic", return_value=100.0):
+      asyncio.run(store.put([("ttl:1", b"c" * 4)], ttl_seconds=10))
+    with mock.patch("server.stability_store.time.monotonic", return_value=111.0):
+      self.assertEqual(store.get(["ttl:1"]), {})
 
 
 class TestPrimaryRankGuardAndWireCompat(unittest.TestCase):
@@ -195,7 +216,8 @@ class TestPrimaryRankGuardAndWireCompat(unittest.TestCase):
     fake_worker = SimpleNamespace(
       generate=lambda *args, **kwargs: {"sequences": [{"tokens": [1], "logprobs": [-0.1], "stop_reason": "stop", **packed}]}
     )
-    proc = TrainingRequestsProcessor(store=SimpleNamespace(), worker=fake_worker)
+    stability = InMemoryStabilityStore()
+    proc = TrainingRequestsProcessor(store=SimpleNamespace(), worker=fake_worker, stability_store=stability)
     cmd = commands.Sample(
       request_id="rank-test",
       model_id="m1",
@@ -204,23 +226,24 @@ class TestPrimaryRankGuardAndWireCompat(unittest.TestCase):
       record_stability_info=True,
     )
 
-    with (
-      mock.patch("server.training_requests_processor.is_primary", return_value=False),
-      mock.patch("server.training_requests_processor.put_local_topk_blob") as put_mock,
-    ):
+    with mock.patch("server.training_requests_processor.is_primary", return_value=False):
       asyncio.run(proc.dispatch_operation(cmd))
-      put_mock.assert_not_called()
+      self.assertEqual(stability.get(["rank-test:0"]), {})
 
-    with (
-      mock.patch("server.training_requests_processor.is_primary", return_value=True),
-      mock.patch("server.training_requests_processor.put_local_topk_blob") as put_mock,
-    ):
+    with mock.patch("server.training_requests_processor.is_primary", return_value=True):
       asyncio.run(proc.dispatch_operation(cmd))
-      put_mock.assert_called_once()
+      self.assertIn("rank-test:0", stability.get(["rank-test:0"]))
 
-  def test_sample_command_wire_omits_default_record_stability_info(self) -> None:
+  def test_sample_command_wire_omits_default_fields(self) -> None:
     default_cmd = commands.Sample(request_id="r1", model_id="m1", prompt_tokens=[1, 2])
-    self.assertNotIn("record_stability_info", commands.wire(default_cmd)["payload"])
+    wired_default = commands.wire(default_cmd)
+    self.assertEqual(wired_default["op"], "sample")
+    self.assertEqual(wired_default["request_id"], "r1")
+    self.assertEqual(wired_default["model_id"], "m1")
+    self.assertIsNone(wired_default["trace_context"])
+    self.assertEqual(wired_default["payload"], {"prompt_tokens": [1, 2]})
+    self.assertEqual(commands.parse_command(wired_default), default_cmd)
+
     opt_in = commands.Sample(request_id="r2", model_id="m1", prompt_tokens=[1, 2], record_stability_info=True)
     wired = commands.wire(opt_in)
     self.assertTrue(wired["payload"]["record_stability_info"])
@@ -258,10 +281,9 @@ class TestEdgeCasesFix11(unittest.TestCase):
     self.assertNotIn("topk_sequence_id", stripped["sequences"][0])
 
   def test_pad_topk_inputs_rejects_bad_spans_and_overflow_in_pass1(self) -> None:
-    worker = BaseTrainerWorker()
-    worker.device = torch.device("cpu")
     blob = pack_topk_blob(*unpack_topk_b64(pack_topk_rows([[(1, -0.2), (2, -1.0)], [(3, -0.3), (4, -1.1)]], k=2)))
-    worker._topk_blob_loader = lambda ids: {sid: blob for sid in ids if sid == "req-1:0"}
+    worker = BaseTrainerWorker(stability_store=_make_memory_store({"req-1:0": blob}))
+    worker.device = torch.device("cpu")
     weights = torch.ones((1, 2))
 
     # Unknown span type raises ValueError (no silent cursor shift).
@@ -351,11 +373,10 @@ class TestTopKCacheTPUPadding(unittest.TestCase):
     return {"req-a:0": blob_a, "req-b:0": blob_b}
 
   def test_cached_spans_and_seq_id_host_side_two_device_ops(self) -> None:
-    blobs = self._make_blobs()
+    stability = _make_memory_store(self._make_blobs())
     with mock.patch.dict(os.environ, {"OPEN_RL_DEVICE": "cpu"}):
-      worker = BaseTrainerWorker()
+      worker = BaseTrainerWorker(stability_store=stability)
     worker.device = torch.device("meta")
-    worker._topk_blob_loader = lambda ids: {sid: blobs[sid] for sid in ids if sid in blobs}
 
     # 3 real rows with 5 sampled/prompt spans total + 1 trailing padding_datum().
     real_data = [
@@ -392,7 +413,7 @@ class TestTopKCacheTPUPadding(unittest.TestCase):
     self.assertEqual(padded_lps.shape, (4, weights.shape[1], 2))
 
   def test_shape_bucketing_cached_spans_and_seq_id_matches_unbucketed(self) -> None:
-    blobs = self._make_blobs()
+    stability = _make_memory_store(self._make_blobs())
     span_data = [
       Datum(
         model_input=[1, 2, 3, 4],
@@ -435,8 +456,7 @@ class TestTopKCacheTPUPadding(unittest.TestCase):
     torch.manual_seed(0)
     model = _TinyCacheLM(vocab_size=8, hidden_size=6)
     with mock.patch.dict(os.environ, {"OPEN_RL_DEVICE": "cpu"}):
-      worker = BaseTrainerWorker()
-    worker._topk_blob_loader = lambda ids: {sid: blobs[sid] for sid in ids if sid in blobs}
+      worker = BaseTrainerWorker(stability_store=stability)
 
     model.zero_grad(set_to_none=True)
     with mock.patch.object(BaseTrainerWorker, "shape_bucketing_enabled", return_value=False):

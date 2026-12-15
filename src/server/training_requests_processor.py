@@ -20,14 +20,8 @@ from accel_timeslicer.time_slicer import TimeSlicerClient, time_slicer_client_fr
 from accel_timeslicer.workload import TRAINER_CLAIM, local_workload_name
 from server.lora_snapshots import freeze_adapter
 from server.model_metadata import get_model_metadata
-from server.sampling_store import (
-  TOPK_CACHE_TTL_SECONDS,
-  SamplingStore,
-  extract_topk_blobs_for_redis,
-  put_local_topk_blob,
-  topk_cache_key,
-  topk_redis_url,
-)
+from server.sampling_store import SamplingStore, extract_topk_blobs_for_redis
+from server.stability_store import STABILITY_REDIS_URL_ENV, StabilityStore, get_stability_store
 from server.store import RedisStore, RequestStore, StateStore, get_state_store, get_store
 from server.telemetry import answered, finish, gpu_turn, observe_operation, popped, serving, set_phase
 from training import commands
@@ -112,6 +106,7 @@ class TrainingRequestsProcessor:
     model_id: str | None = None,
     active_tenant_set_id: str | None = None,
     time_slicer: TimeSlicerClient | None = None,
+    stability_store: StabilityStore | None = None,
   ):
     # A trainer started for one model drains that model's queue, sliced or not.
     # Only a LoRA trainer serving a tenant set reads the set instead.
@@ -125,6 +120,7 @@ class TrainingRequestsProcessor:
     self.store = store
     # Sampling pools live in Redis, so the in-process trainer's in-memory store has none.
     self.sampling = SamplingStore(store.redis) if isinstance(store, RedisStore) else None
+    self._stability_store = stability_store
     self.worker = worker
     self.model_id = model_id
     self.active_tenant_set_id = active_tenant_set_id
@@ -364,6 +360,11 @@ class TrainingRequestsProcessor:
     metrics = self.worker.last_save_metrics
     return {"metrics": dict(metrics)} if metrics else {}
 
+  def _get_stability_store(self) -> StabilityStore | None:
+    if self._stability_store is None:
+      self._stability_store = get_stability_store(require_remote=isinstance(self.store, RedisStore))
+    return self._stability_store
+
   async def dispatch_operation(self, command: commands.TrainingCommand) -> dict[str, Any]:
     match command:
       case commands.CreateModel():
@@ -427,24 +428,10 @@ class TrainingRequestsProcessor:
         if command.record_stability_info and command.topk_sample_logprobs > 0:
           result, topk_blobs = extract_topk_blobs_for_redis(command.request_id, result)
           if topk_blobs and is_primary():
-            if isinstance(self.store, RedisStore):
-              cache_url = topk_redis_url()
-              if not cache_url:
-                raise RuntimeError("record_stability_info requires OPEN_RL_TOPK_REDIS_URL to be configured")
-              import redis.asyncio as aioredis
-
-              ttl = int(os.getenv("OPEN_RL_TOPK_CACHE_TTL_SECONDS", str(TOPK_CACHE_TTL_SECONDS)))
-              cache_client = aioredis.Redis.from_url(cache_url, decode_responses=False)
-              try:
-                async with cache_client.pipeline(transaction=False) as pipe:
-                  for seq_id, blob in topk_blobs:
-                    pipe.set(topk_cache_key(seq_id), blob, ex=ttl)
-                  await pipe.execute()
-              finally:
-                await cache_client.aclose()
-            else:
-              for seq_id, blob in topk_blobs:
-                put_local_topk_blob(seq_id, blob)
+            stability = self._get_stability_store()
+            if stability is None:
+              raise RuntimeError(f"record_stability_info requires {STABILITY_REDIS_URL_ENV} to be configured")
+            await stability.put(topk_blobs)
         return result
       case commands.SaveState():
         result = await asyncio.to_thread(self.worker.save_state, command.model_id, command.state_path, command.include_optimizer, command.kind)

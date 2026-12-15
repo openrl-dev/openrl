@@ -12,16 +12,8 @@ from torch.utils.checkpoint import checkpoint
 from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
 from server import telemetry
-from server.sampling_store import (
-  TOPK_MASK_LOGPROB,
-  TOPK_MGET_BATCH_SIZE,
-  get_local_topk_blob,
-  topk_cache_key,
-  topk_delete_on_consume,
-  topk_redis_url,
-  unpack_topk_blob,
-  validate_sequence_id,
-)
+from server.sampling_store import TOPK_MASK_LOGPROB, unpack_topk_blob
+from server.stability_store import StabilityStore, get_stability_store, validate_sequence_id
 from training import losses
 from training.device import resolve_device
 from training.types import Datum
@@ -118,14 +110,13 @@ class BaseTrainerWorker:
   # Whether every data-parallel rank runs the same pass shapes (see aligned_passes).
   aligned_shapes = False
 
-  def __init__(self):
+  def __init__(self, stability_store: StabilityStore | None = None):
     self.tokenizer: PreTrainedTokenizerBase | None = None
     self.device = resolve_device()
     self.last_token_budget: int | None = None
     # What the last save moved, for the op record: a sparse delta's density and size, or empty for a full checkpoint.
     self.last_save_metrics: dict[str, float] = {}
-    self._topk_redis: Any = None
-    self._topk_blob_loader: Any = None
+    self._stability_store: StabilityStore | None = stability_store
 
   def is_ready(self) -> bool:
     """Whether a model is loaded and the worker can serve requests. The
@@ -533,43 +524,16 @@ class BaseTrainerWorker:
 
     return target_token_ids, weights, lengths
 
+  def _get_stability_store(self) -> StabilityStore:
+    if self._stability_store is None:
+      store = get_stability_store(require_remote=False)
+      assert store is not None
+      self._stability_store = store
+    return self._stability_store
+
   def _load_topk_blobs(self, sequence_ids: list[str]) -> dict[str, bytes]:
-    """Fetch top-K binary blobs from the dedicated cache Redis (OPEN_RL_TOPK_REDIS_URL) or local cache."""
-    if not sequence_ids:
-      return {}
-    unique_ids = list(dict.fromkeys(validate_sequence_id(sid) for sid in sequence_ids))
-    if self._topk_blob_loader is not None:
-      return self._topk_blob_loader(unique_ids)
-
-    consume = topk_delete_on_consume()
-    cache_url = topk_redis_url()
-    if cache_url:
-      if self._topk_redis is None:
-        import redis as sync_redis
-
-        self._topk_redis = sync_redis.Redis.from_url(cache_url, decode_responses=False)
-      batch_size = max(1, int(os.getenv("OPEN_RL_TOPK_MGET_BATCH_SIZE", str(TOPK_MGET_BATCH_SIZE))))
-      out: dict[str, bytes] = {}
-      fetched_keys: list[str] = []
-      for start in range(0, len(unique_ids), batch_size):
-        chunk_ids = unique_ids[start : start + batch_size]
-        keys = [topk_cache_key(sid) for sid in chunk_ids]
-        values = self._topk_redis.mget(keys)
-        for sid, key, raw in zip(chunk_ids, keys, values, strict=True):
-          if raw is not None:
-            out[sid] = bytes(raw)
-            fetched_keys.append(key)
-      if consume and fetched_keys:
-        for start in range(0, len(fetched_keys), batch_size):
-          self._topk_redis.delete(*fetched_keys[start : start + batch_size])
-      return out
-
-    out = {}
-    for sid in unique_ids:
-      raw = get_local_topk_blob(sid, consume=consume)
-      if raw is not None:
-        out[sid] = raw
-    return out
+    """Fetch top-K binary blobs from the configured stability store."""
+    return self._get_stability_store().get(sequence_ids)
 
   def _unpack_blob_tensors(self, raw: bytes) -> tuple[torch.Tensor, torch.Tensor, int, int]:
     """Unpack a binary top-K blob into CPU tensors so padding stays host-side."""
