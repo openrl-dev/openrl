@@ -420,7 +420,7 @@ class TrainingRequestsProcessor:
         checkpoint = await asyncio.to_thread(self.worker.save_for_sampler, command.model_id, command.alias, ref)
         if checkpoint:
           await self.drop_old_checkpoints(command.model_id, checkpoint)
-        elif is_primary() and ref:
+        elif is_primary() and ref and (command.path or self.sampling is not None):
           # A sampler serves a LoRA save by its reference, so the adapter is frozen under that name.
           await asyncio.to_thread(freeze_adapter, command.model_id, self.worker.base_model_name, command.path, command.sampling_session_id)
           if command.path:

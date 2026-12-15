@@ -82,6 +82,21 @@ class SinglesProcessLoraSamplerSaveTest(unittest.TestCase):
       self.assertIn(ref, asyncio.run(state.set_members(lora_sampler_names_key("run-a"))))
       self.assertTrue((snapshot_root() / snapshot_name(ref)).is_dir())
 
+  def test_an_unnamed_lora_sampler_save_does_not_freeze_without_redis(self) -> None:
+    """Unlike a named save, an unnamed (session-only) save has nothing to rotate it out
+    later (drop_old_checkpoints only runs for the FFT `if checkpoint:` branch), so without
+    a Redis sampling pool it must stay skipped exactly as before #291, or every ephemeral
+    save leaks an adapter copy under snapshot_root() that nothing ever cleans up."""
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"REDIS_URL": "redis://test", "OPEN_RL_TMP_DIR": tmp}, clear=True):
+      proc = trp.TrainingRequestsProcessor(InMemoryStore(), RecordingLoraWorker(), "run-a", time_slicer=SlicerStub())
+      session_ref = "tinker://run-a/sampler_weights/session-7"
+      command = commands.SaveWeightsForSampler(request_id="r1", model_id="run-a", sampling_session_id=session_ref)
+
+      asyncio.run(proc.dispatch_operation(command))
+
+      self.assertIsNone(proc.sampling)
+      self.assertFalse((snapshot_root() / snapshot_name(session_ref)).exists())
+
 
 class PinnedVersionTest(RedisTestCase):
   async def test_a_version_a_pending_request_names_outlives_retention(self) -> None:
