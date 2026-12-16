@@ -2,6 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/openrl-dev/openrl?label=release)](https://github.com/openrl-dev/openrl/releases/latest)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16402/badge)](https://www.bestpractices.dev/projects/16402)
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fopenrl-dev%2Fopenrl.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Fopenrl-dev%2Fopenrl?ref=badge_shield)
 
 OpenRL implements [Tinker](https://tinker-docs.thinkingmachines.ai/) compatible API for fine-tuning language models that you can run on your own infrastructure (machine or a kubernetes cluster). You can use the Tinker SDK to orchestrate RL training loops by writing imperative Python code directly from your local machine.
 
@@ -181,6 +182,9 @@ Code is licensed under the [Apache 2.0 License](LICENSE). Documentation, includi
 `docs/` tree, the website content under `site/`, and this README, is licensed under
 [Creative Commons Attribution 4.0 International](LICENSE-docs) (CC BY 4.0), per the
 [CNCF IP Policy](https://github.com/cncf/foundation/blob/main/charter.md#11-ip-policy).
+
+
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fopenrl-dev%2Fopenrl.svg?type=large)](https://app.fossa.com/projects/git%2Bgithub.com%2Fopenrl-dev%2Fopenrl?ref=badge_large)
 
 ## Disclaimer
 
