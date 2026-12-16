@@ -127,7 +127,9 @@ def install_fp8_lm_head_hook() -> None:
   logger.info("Installed optional W8A8 FP8 LogitsProcessor._apply_head hook")
 
 
-def _has_fp8_weights(model: torch.nn.Module) -> bool:
+def _has_fp8_weights(model: torch.nn.Module, model_config: object | None = None) -> bool:
+  if getattr(model_config, "quantization", None):
+    return True
   for param in model.parameters():
     if param.dtype in FP8_DTYPES:
       return True
@@ -261,7 +263,7 @@ class DeltaSnapshotWeightTransferEngine(WeightTransferEngine):
       # Patch indices are in checkpoint layout; TPU linear weights are transposed.
       if flipped:
         raise ValueError("Sparse deltas cannot patch transposed TPU weights; use weight_sync_strategy=full")
-      if _has_fp8_weights(self.model):
+      if _has_fp8_weights(self.model, getattr(self, "model_config", None)):
         self._apply_sparse_patches_via_shadow(path, metadata)
       else:
         patches = read_sparse_patches(path, metadata, self.device)
