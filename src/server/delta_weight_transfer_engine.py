@@ -128,6 +128,7 @@ def install_fp8_lm_head_hook() -> None:
 
 
 def _has_fp8_weights(model: torch.nn.Module, model_config: object | None = None) -> bool:
+  """Whether the loaded model uses quantized/FP8 weights that require CPU-shadow reload for sparse deltas."""
   if getattr(model_config, "quantization", None):
     return True
   for param in model.parameters():
@@ -279,10 +280,13 @@ class DeltaSnapshotWeightTransferEngine(WeightTransferEngine):
       if not files or any(not file.endswith(".safetensors") or Path(file).name == "delta.safetensors" for file in files):
         raise ValueError(f"No full checkpoint safetensors found at {path}")
       clear_flipped(flipped)
+      sync_strategy = (os.getenv("OPEN_RL_WEIGHT_SYNC_STRATEGY") or "").strip().lower()
       keep_shadow = self._cpu_shadow is not None or (
-        not flipped and _has_fp8_weights(self.model, getattr(self, "model_config", None)) and os.getenv("OPEN_RL_WEIGHT_SYNC_STRATEGY") != "full"
+        not flipped and _has_fp8_weights(self.model, getattr(self, "model_config", None)) and sync_strategy != "full"
       )
       if keep_shadow:
+        # Drop the previous CPU shadow before building the new one to avoid a 2x host-RAM spike.
+        self._cpu_shadow = None
         new_shadow = {name: tensor.detach().cpu().clone() for name, tensor in safetensors_weights_iterator(files, use_tqdm_on_load=False)}
         # Dense checkpoints need layerwise post-processing; sparse patches must bypass it.
         self._reload(list(new_shadow.items()))

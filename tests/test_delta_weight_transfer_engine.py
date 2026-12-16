@@ -125,9 +125,9 @@ class FlippedModel(PackedModel):
 
 
 class WeightTransferEngineTest(unittest.TestCase):
-  def make_engine(self, model, **model_config_kwargs):
+  def make_engine(self, weights_model, **model_config_kwargs):
     config = SimpleNamespace(parallel_config=SimpleNamespace(), model_config=SimpleNamespace(**model_config_kwargs))
-    return DeltaSnapshotWeightTransferEngine(None, config, torch.device("cpu"), model)
+    return DeltaSnapshotWeightTransferEngine(None, config, torch.device("cpu"), weights_model)
 
   def apply(self, engine, directory):
     engine.start_weight_update()
