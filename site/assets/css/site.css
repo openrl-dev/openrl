@@ -106,6 +106,7 @@ details.numbers[open] { padding-bottom: .4em; }
 .chroma .nf, .chroma .fm, .chroma .nb, .chroma .bp { color: #FFFFFF; }
 .chroma .nv, .chroma .nn, .chroma .na, .chroma .nt { color: #C9D9A0; }
 .chroma .gp { color: #8A8879; }
+.chroma .hl { display: block; background: rgba(231, 194, 124, 0.16); border-left: 3px solid #E7C27C; margin: 0 -18px; padding: 0 15px; }
 
 /* ---------- ported from the deck: diagrams ---------- */
   .arch {
