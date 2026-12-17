@@ -47,8 +47,10 @@ calling every public SDK method:
 - `TrainingClient`: `forward`, `forward_backward`, `optim_step`, `save_state`, `load_state`
   (with and without optimizer), `save_weights_for_sampler`,
   `save_weights_and_get_sampling_client`, `create_sampling_client`, `get_info`, `get_tokenizer`,
-  `save_weights_external`, `get_external_weights_urls`.
+  `save_weights_external`.
 - `SamplingClient`: `sample`, `compute_logprobs`, `get_base_model`, `get_tokenizer`.
+- `RestClient`: `get_external_weights_urls`. Pass the `tinker_path` returned by `save_weights_external`
+  (it lives on `RestClient`, not `TrainingClient`, in the pinned 0.41.0 SDK).
 
 Not supported: the `RestClient` checkpoint listing, deletion, archive and publish calls,
 `external_weights_upload_start`/`external_weights_upload_finish` (client-to-server uploads), and

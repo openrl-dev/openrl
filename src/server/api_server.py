@@ -640,9 +640,16 @@ def tinker_state_path(state_path: str) -> str:
 def external_weights_dir(model_id: str, name: str) -> str:
   """Where a save_weights_external() checkpoint lives. Kept under its own
   external_weights/ subtree, separate from tinker://.../weights/, so
-  load_weights and the sampler never resolve one of these by accident."""
-  if os.path.isabs(name):
-    return name
+  load_weights and the sampler never resolve one of these by accident.
+
+  Unlike checkpoint_state_path, there is no absolute-path escape hatch here: model_id and name are
+  reachable straight from URL path segments (even "..", once percent-decoded) on the listing and
+  download routes, which sign and serve whatever this resolves to. A caller that wants a specific
+  on-disk location for an external export has no legitimate reason to ask for one outside
+  TMP_DIR/checkpoints/<model_id>/external_weights/."""
+  for value, label in ((model_id, "model_id"), (name, "checkpoint name")):
+    if not value or value in (".", "..") or "/" in value or "\\" in value or os.path.isabs(value):
+      raise ValueError(f"Invalid {label} for an external-weights checkpoint: {value!r}")
   return os.path.join(TMP_DIR, "checkpoints", model_id, "external_weights", name)
 
 
@@ -654,6 +661,14 @@ def tinker_external_weights_path(path: str) -> str:
     if model_id and sep:
       return f"tinker://{model_id}/external_weights/{rest}"
   return path
+
+
+def external_weights_dir_or_400(model_id: str, name: str) -> str:
+  """external_weights_dir, with its ValueError turned into the 400 a request-time caller wants."""
+  try:
+    return external_weights_dir(model_id, name)
+  except ValueError as e:
+    raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 # OPEN_RL_EXTERNAL_WEIGHTS_SECRET, if set, wins outright (e.g. a secret pulled from a mounted
@@ -1626,7 +1641,7 @@ async def save_weights_external(req: SaveWeightsExternalRequest):
   if seq_id is None:
     seq_id = int(time.time() * 1000)
   name = req.path or f"{model_id}-ext-{seq_id}"
-  dest = external_weights_dir(model_id, name)
+  dest = external_weights_dir_or_400(model_id, name)
   req_id = await enqueue(
     commands.SaveWeightsExternal(
       request_id=new_request_id(),
@@ -1642,10 +1657,17 @@ EXTERNAL_WEIGHTS_URL_TTL_SECONDS = int(os.getenv("OPEN_RL_EXTERNAL_WEIGHTS_URL_T
 
 
 @app.get("/api/v1/training_runs/{model_id}/checkpoints/{checkpoint_id}/external_weights_urls")
+@app.get("/api/v1/training_runs/{model_id}/checkpoints/external_weights/{checkpoint_id}/external_weights_urls")
 async def get_external_weights_urls(model_id: str, checkpoint_id: str, request: Request):
-  """TrainingClient.get_external_weights_urls(). Lists one signed, expiring
-  download URL per file in a save_weights_external() checkpoint."""
-  checkpoint_dir = external_weights_dir(model_id, checkpoint_id)
+  """RestClient.get_external_weights_urls(). Lists one signed, expiring download URL per file in a
+  save_weights_external() checkpoint.
+
+  The SDK's ParsedCheckpointTinkerPath keeps the "external_weights/" segment inside checkpoint_id
+  (tinker://<run>/external_weights/<name> -> checkpoint_id="external_weights/<name>"), so a real
+  client request has one path segment more than this route's {checkpoint_id} alone would match.
+  The second route decorator accepts that shape directly; both hand the handler the bare name, so
+  external_weights_dir below never sees "external_weights/" doubled into the path it builds."""
+  checkpoint_dir = external_weights_dir_or_400(model_id, checkpoint_id)
   if await _reap_external_weights_if_expired(checkpoint_dir):
     raise HTTPException(status_code=404, detail=f"No external-weights checkpoint {checkpoint_id!r} for model {model_id!r}")
   expires = int(time.time()) + EXTERNAL_WEIGHTS_URL_TTL_SECONDS
@@ -1668,9 +1690,10 @@ async def download_external_weights_file(model_id: str, checkpoint_id: str, path
   surface itself — it is what those signed URLs point at."""
   if not await _verify_external_weights_download(model_id, checkpoint_id, path, expires, sig):
     raise HTTPException(status_code=403, detail="Invalid or expired download URL")
-  if await _reap_external_weights_if_expired(external_weights_dir(model_id, checkpoint_id)):
+  checkpoint_dir = external_weights_dir_or_400(model_id, checkpoint_id)
+  if await _reap_external_weights_if_expired(checkpoint_dir):
     raise HTTPException(status_code=404, detail="Checkpoint not found or its save_weights_external ttl_seconds has elapsed")
-  checkpoint_dir = os.path.realpath(external_weights_dir(model_id, checkpoint_id))
+  checkpoint_dir = os.path.realpath(checkpoint_dir)
   # The signature covers `path` verbatim, so this also guards against the
   # checkpoint-dir escape ("../../etc/passwd" or an absolute path) that the
   # OpenRL PR #546 review caught in the sibling checkpoint-listing endpoint.

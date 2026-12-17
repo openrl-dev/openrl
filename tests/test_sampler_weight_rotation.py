@@ -65,5 +65,29 @@ class PinnedVersionTest(RedisTestCase):
     self.assertEqual(sorted(os.listdir(versions)), ["sampler-1", "sampler-3", "sampler-4", "sampler-5"])
 
 
+class ExternalWeightsLivenessOrderingTest(unittest.TestCase):
+  def test_the_liveness_marker_exists_before_save_state_runs(self) -> None:
+    # api_server.py's reaper treats an absent liveness marker as "expired, delete it". Writing the
+    # marker only after save_state finishes would let a get_external_weights_urls/download request
+    # that lands mid-save see no marker yet and reap a checkpoint that is still being written.
+    state = InMemoryStateStore()
+    marker_present_during_save = []
+
+    class OrderCheckingWorker(trp.FFTTrainingWorker):
+      def save_state(self, model_id, state_path, include_optimizer=False, kind="state"):
+        marker_present_during_save.append(state.get_value_sync(trp.external_weights_liveness_key(state_path)) is not None)
+        os.makedirs(state_path, exist_ok=True)
+        return {"path": state_path}
+
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"REDIS_URL": "redis://test"}):
+      worker = OrderCheckingWorker()
+      proc = trp.TrainingRequestsProcessor(InMemoryStore(), worker, "run-a", time_slicer=SlicerStub())
+      proc.state = state
+      command = commands.SaveWeightsExternal(request_id="r1", model_id="run-a", path=os.path.join(tmp, "ext-1"))
+      asyncio.run(proc.dispatch_operation(command))
+
+    self.assertEqual(marker_present_during_save, [True])
+
+
 if __name__ == "__main__":
   unittest.main()

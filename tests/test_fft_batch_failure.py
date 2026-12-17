@@ -1,10 +1,11 @@
 import asyncio
 import contextlib
 import os
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from server.store import InMemoryStore
+from server.store import InMemoryStateStore, InMemoryStore
 from server.training_requests_processor import TrainingRequestsProcessor
 
 
@@ -33,6 +34,31 @@ class BrokenWorker:
 
   def sleep(self):
     pass
+
+
+class OffloadGuardedWorker:
+  """Reproduces FFTTrainingWorker's real cpu_offload guard without needing CUDA: wake_up there is a
+  no-op off real hardware, which would hide a misclassified save op reaching it while offloaded."""
+
+  cpu_offload = True
+
+  def __init__(self):
+    self._is_offloaded = True
+    self.save_calls: list[str] = []
+    self.last_save_metrics: dict = {}
+
+  def wake_up(self):
+    self._is_offloaded = False
+
+  def sleep(self):
+    self._is_offloaded = True
+
+  def save_state(self, model_id, state_path, include_optimizer=False, kind="state"):
+    if self.cpu_offload and not self._is_offloaded:
+      raise RuntimeError("Cannot save state while worker is not offloaded (self._is_offloaded is False) when cpu_offload=True.")
+    self.save_calls.append(kind)
+    os.makedirs(state_path, exist_ok=True)
+    return {"path": state_path}
 
 
 class BatchStore(InMemoryStore):
@@ -83,6 +109,21 @@ class FFTBatchFailureTest(unittest.TestCase):
     asyncio.run(proc.run_once())
     self.assertEqual(store.futures["sv-1"]["type"], "SaveWeightsResponse")
     self.assertEqual(exits, [False])
+
+  def test_save_weights_external_runs_offloaded_like_save_state_does(self) -> None:
+    # If save_weights_external is ever dropped from handle_batch's save_ops, this request is
+    # misclassified as a GPU op, which wakes the worker (clearing _is_offloaded) before running it,
+    # so OffloadGuardedWorker.save_state's cpu_offload guard raises and the result below would come
+    # back as a RequestFailedResponse instead.
+    with tempfile.TemporaryDirectory() as tmp:
+      store = BatchStore([{"request_id": "ew-1", "op": "save_weights_external", "model_id": "run-a", "path": os.path.join(tmp, "ext-1")}])
+      worker = OffloadGuardedWorker()
+      with patch.dict(os.environ, {"REDIS_URL": "redis://test"}):
+        proc = TrainingRequestsProcessor(store, worker, "run-a", time_slicer=SlicerStub())
+      proc.state = InMemoryStateStore()
+      asyncio.run(proc.run_once())
+      self.assertEqual(store.futures["ew-1"]["type"], "external_weights_saved", store.futures["ew-1"])
+      self.assertEqual(worker.save_calls, ["external"])
 
 
 if __name__ == "__main__":

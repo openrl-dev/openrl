@@ -307,7 +307,7 @@ class TrainingRequestsProcessor:
         await self.process_request(request)
       return
 
-    save_ops = {"save_state", "save_weights_for_sampler"}
+    save_ops = {"save_state", "save_weights_external", "save_weights_for_sampler"}
     gpu_reqs = [r for r in requests if r.get("op") not in save_ops]
     save_reqs = [r for r in requests if r.get("op") in save_ops]
 
@@ -459,12 +459,17 @@ class TrainingRequestsProcessor:
         await asyncio.to_thread(self.worker.load_from_state, command.model_id, command.state_path, command.restore_optimizer, **kwargs)
         return {"path": command.state_path, "model_id": command.model_id, "type": "weights_loaded"}
       case commands.SaveWeightsExternal():
+        if self.state is None:
+          self.state = get_state_store()
+        # Written before save_state runs, not after: a concurrent get_external_weights_urls or
+        # download request that lands mid-save sees the marker already there (not "expired") rather
+        # than racing the still-running save to reap a directory that is only partially written. A
+        # request that lands before this line finds no directory yet and 404s normally — nothing on
+        # disk exists for it to delete. ttl_seconds then counts from save start, not save completion.
+        await self.state.set_value(external_weights_liveness_key(command.path), "1", ttl_seconds=command.ttl_seconds)
         result = await asyncio.to_thread(self.worker.save_state, command.model_id, command.path, False, "external")
         path = result.get("path", command.path)
         size_bytes = await asyncio.to_thread(_dir_size_bytes, path)
-        if self.state is None:
-          self.state = get_state_store()
-        await self.state.set_value(external_weights_liveness_key(path), "1", ttl_seconds=command.ttl_seconds)
         return {"path": path, "size_bytes": size_bytes, "type": "external_weights_saved", **self.save_metrics()}
       case commands.SaveWeightsForSampler():
         ref = command.path or command.sampling_session_id

@@ -350,6 +350,51 @@ class ExternalWeightsTest(ApiServerTest):
         )
         self.assertEqual(response.status_code, 400, path)
 
+  def test_save_weights_external_rejects_a_traversal_name(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      for bad_path in ("..", "../elsewhere", "/etc/passwd"):
+        response = self.post("save_weights_external", {"model_id": "job-a", "path": bad_path})
+        self.assertEqual(response.status_code, 400, bad_path)
+      self.assertEqual(os.listdir(tmp_dir), [])
+
+  def test_external_weights_urls_rejects_a_traversal_checkpoint_id_or_model_id(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      # A real checkpoint under job-a/weights/ (not external_weights/) that a ".." checkpoint_id
+      # would otherwise walk into and sign if external_weights_dir didn't reject it.
+      sibling = os.path.join(tmp_dir, "checkpoints", "job-a", "weights", "final")
+      os.makedirs(sibling)
+      with open(os.path.join(sibling, "secret.bin"), "wb") as f:
+        f.write(b"not an external-weights file")
+
+      response = self.client.get("/api/v1/training_runs/job-a/checkpoints/%2e%2e/external_weights_urls")
+      self.assertEqual(response.status_code, 400)
+
+      response = self.client.get("/api/v1/training_runs/%2e%2e/checkpoints/ckpt-1/external_weights_urls")
+      self.assertEqual(response.status_code, 400)
+
+  def test_external_weights_download_rejects_a_traversal_checkpoint_id_or_model_id(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      expires = int(time.time()) + 3600
+      for model_id, checkpoint_id in (("..", "ckpt-1"), ("job-a", "..")):
+        sig = asyncio.run(api_server._sign_external_weights_download(model_id, checkpoint_id, "f.bin", expires))
+        response = self.client.get(
+          "/api/v1/external_weights_download",
+          params={"model_id": model_id, "checkpoint_id": checkpoint_id, "path": "f.bin", "expires": expires, "sig": sig},
+        )
+        self.assertEqual(response.status_code, 400, (model_id, checkpoint_id))
+
+  def test_external_weights_urls_accepts_the_sdks_checkpoint_id_shape(self) -> None:
+    # The pinned tinker 0.41.0 SDK's RestClient.get_external_weights_urls sends
+    # checkpoint_id="external_weights/<name>" (it keeps the type segment from the tinker path), not
+    # the bare name — a real SDK call uses this route shape, not the bare {checkpoint_id} one.
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      self.make_checkpoint("job-a", "ckpt-1", {"f.bin": b"data"})
+
+      response = self.client.get("/api/v1/training_runs/job-a/checkpoints/external_weights/ckpt-1/external_weights_urls")
+
+    self.assertEqual(response.status_code, 200)
+    self.assertEqual(list(response.json()["urls"].keys()), ["f.bin"])
+
   def test_signing_secret_is_shared_across_replicas_via_state_store(self) -> None:
     # Simulates a second API server replica: a fresh process has no cached secret, but
     # set_value_if_absent on the (shared, e.g. Redis-backed in production) StateStore converges it
