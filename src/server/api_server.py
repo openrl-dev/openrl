@@ -1,23 +1,28 @@
 # This file contains the FastAPI server entry point and request handlers for the Open-RL API backend.
 
 import asyncio
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import time
 import traceback
 import uuid
 from collections import defaultdict
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.utils import is_body_allowed_for_status_code
 from opentelemetry import propagate, trace
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
@@ -481,6 +486,13 @@ class SaveWeightsRequest(ModelRequest):
   path: str | None = None
 
 
+class SaveWeightsExternalRequest(ModelRequest):
+  seq_id: int | str | None = None
+  path: str | None = None
+  ttl_seconds: int | None = None
+  age_encryption_recipients: list[str] | None = None
+
+
 class LoadWeightsRequest(BaseModel):
   # SDK >= 0.40 creates a training client from a checkpoint in one request by
   # omitting model_id and sending session_id + model_seq_id instead.
@@ -622,6 +634,62 @@ def tinker_state_path(state_path: str) -> str:
     if model_id and sep:
       return f"tinker://{model_id}/weights/{rest}"
   return state_path
+
+
+def external_weights_dir(model_id: str, name: str) -> str:
+  """Where a save_weights_external() checkpoint lives. Kept under its own
+  external_weights/ subtree, separate from tinker://.../weights/, so
+  load_weights and the sampler never resolve one of these by accident."""
+  if os.path.isabs(name):
+    return name
+  return os.path.join(TMP_DIR, "checkpoints", model_id, "external_weights", name)
+
+
+def tinker_external_weights_path(path: str) -> str:
+  """The tinker path for an external-weights checkpoint directory, mirroring tinker_state_path."""
+  root = os.path.join(TMP_DIR, "checkpoints") + os.sep
+  if path.startswith(root):
+    model_id, sep, rest = path[len(root) :].partition("/external_weights/")
+    if model_id and sep:
+      return f"tinker://{model_id}/external_weights/{rest}"
+  return path
+
+
+# Dev/single-process fallback only: a secret generated here does not survive a
+# restart and is not shared across replicas, so signed URLs minted by one
+# process fail to validate against another. Set OPEN_RL_EXTERNAL_WEIGHTS_SECRET
+# explicitly for any deployment with more than one API server process.
+_ephemeral_external_weights_secret = secrets.token_bytes(32)
+_warned_ephemeral_external_weights_secret = False
+
+
+def _external_weights_signing_secret() -> bytes:
+  global _warned_ephemeral_external_weights_secret
+  secret = os.getenv("OPEN_RL_EXTERNAL_WEIGHTS_SECRET")
+  if secret:
+    return secret.encode()
+  if not _warned_ephemeral_external_weights_secret:
+    logging.getLogger(__name__).warning(
+      "OPEN_RL_EXTERNAL_WEIGHTS_SECRET is not set; signing external-weights "
+      "download URLs with an ephemeral per-process secret. This is fine for a "
+      "single process, but set the env var explicitly if the API server runs "
+      "as more than one replica, or URLs minted by one will not verify on another."
+    )
+    _warned_ephemeral_external_weights_secret = True
+  return _ephemeral_external_weights_secret
+
+
+def _sign_external_weights_download(model_id: str, checkpoint_id: str, rel_path: str, expires: int) -> str:
+  secret = _external_weights_signing_secret()
+  msg = f"{model_id}/{checkpoint_id}/{rel_path}:{expires}".encode()
+  return hmac.new(secret, msg, sha256).hexdigest()
+
+
+def _verify_external_weights_download(model_id: str, checkpoint_id: str, rel_path: str, expires: int, sig: str) -> bool:
+  if time.time() >= expires:
+    return False
+  expected = _sign_external_weights_download(model_id, checkpoint_id, rel_path, expires)
+  return hmac.compare_digest(expected, sig)
 
 
 def base_model_id_from_sampling_ref(model_id: str | None) -> str | None:
@@ -913,13 +981,17 @@ def translate_future_result(result: dict) -> dict:
     "weights_loaded": "load_weights",
     "sampler_weights_saved": "save_weights_for_sampler",
     "weights_saved": "save_weights",
+    "external_weights_saved": "save_weights_external",
   }
   if result_type in public_type_by_internal_type:
     response = dict(result)
     response["type"] = public_type_by_internal_type[result_type]
     if result_type == "state_saved" and isinstance(response.get("path"), str):
       response["path"] = tinker_state_path(response["path"])
-    if result_type in ("state_saved", "sampler_weights_saved", "weights_saved"):
+    if result_type == "external_weights_saved" and isinstance(response.get("path"), str):
+      response["path"] = tinker_external_weights_path(response["path"])
+      response.pop("size_bytes", None)  # worker-side only; tinker's SaveWeightsExternalResponse has no size_bytes
+    if result_type in ("state_saved", "sampler_weights_saved", "weights_saved", "external_weights_saved"):
       response.pop("metrics", None)  # recorded by telemetry on the worker; not part of the SDK's save responses
     if result_type == "sample_completed":
       return _decode_sample_json_topk(response)
@@ -1524,6 +1596,75 @@ async def save_weights_for_sampler(req: SaveWeightsForSamplerRequest):
     )
   )
   return {"request_id": req_id}
+
+
+@app.post("/api/v1/save_weights_external")
+async def save_weights_external(req: SaveWeightsExternalRequest):
+  """TrainingClient.save_weights_external().
+
+  Saves HuggingFace-format weights for a consumer outside the cluster (no
+  sampler, no load_weights resume) and makes them fetchable afterwards
+  through signed, time-limited URLs from get_external_weights_urls.
+  """
+  if req.age_encryption_recipients:
+    raise HTTPException(status_code=501, detail="save_weights_external: age_encryption_recipients is not supported yet")
+  model_id = req.model_id
+  seq_id = req.seq_id
+  if seq_id is None:
+    seq_id = int(time.time() * 1000)
+  name = req.path or f"{model_id}-ext-{seq_id}"
+  dest = external_weights_dir(model_id, name)
+  req_id = await enqueue(
+    commands.SaveWeightsExternal(
+      request_id=new_request_id(),
+      model_id=model_id,
+      path=dest,
+      ttl_seconds=req.ttl_seconds,
+    )
+  )
+  return {"request_id": req_id}
+
+
+EXTERNAL_WEIGHTS_URL_TTL_SECONDS = int(os.getenv("OPEN_RL_EXTERNAL_WEIGHTS_URL_TTL_SECONDS", str(3600)))
+
+
+@app.get("/api/v1/training_runs/{model_id}/checkpoints/{checkpoint_id}/external_weights_urls")
+async def get_external_weights_urls(model_id: str, checkpoint_id: str, request: Request):
+  """TrainingClient.get_external_weights_urls(). Lists one signed, expiring
+  download URL per file in a save_weights_external() checkpoint."""
+  checkpoint_dir = external_weights_dir(model_id, checkpoint_id)
+  if not os.path.isdir(checkpoint_dir):
+    raise HTTPException(status_code=404, detail=f"No external-weights checkpoint {checkpoint_id!r} for model {model_id!r}")
+  expires = int(time.time()) + EXTERNAL_WEIGHTS_URL_TTL_SECONDS
+  urls = {}
+  for root, _dirs, files in os.walk(checkpoint_dir):
+    for fname in files:
+      rel_path = os.path.relpath(os.path.join(root, fname), checkpoint_dir)
+      sig = _sign_external_weights_download(model_id, checkpoint_id, rel_path, expires)
+      download_path = app.url_path_for("download_external_weights_file")
+      urls[rel_path] = (
+        f"{str(request.base_url).rstrip('/')}{download_path}"
+        f"?model_id={quote(model_id)}&checkpoint_id={quote(checkpoint_id)}&path={quote(rel_path)}&expires={expires}&sig={sig}"
+      )
+  return {"urls": urls, "expires": datetime.fromtimestamp(expires, tz=UTC).isoformat()}
+
+
+@app.get("/api/v1/external_weights_download", name="download_external_weights_file")
+async def download_external_weights_file(model_id: str, checkpoint_id: str, path: str, expires: int, sig: str):
+  """Serves one file named by a get_external_weights_urls() URL. Not part of the tinker client
+  surface itself — it is what those signed URLs point at."""
+  if not _verify_external_weights_download(model_id, checkpoint_id, path, expires, sig):
+    raise HTTPException(status_code=403, detail="Invalid or expired download URL")
+  checkpoint_dir = os.path.realpath(external_weights_dir(model_id, checkpoint_id))
+  # The signature covers `path` verbatim, so this also guards against the
+  # checkpoint-dir escape ("../../etc/passwd" or an absolute path) that the
+  # OpenRL PR #546 review caught in the sibling checkpoint-listing endpoint.
+  full_path = os.path.realpath(os.path.join(checkpoint_dir, path))
+  if os.path.isabs(path) or os.path.commonpath([checkpoint_dir, full_path]) != checkpoint_dir:
+    raise HTTPException(status_code=400, detail="Invalid path")
+  if not os.path.isfile(full_path):
+    raise HTTPException(status_code=404, detail="File not found")
+  return FileResponse(full_path)
 
 
 @app.post("/api/v1/save_weights")

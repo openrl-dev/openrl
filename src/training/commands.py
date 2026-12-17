@@ -95,6 +95,13 @@ class SaveWeightsForSampler(Command):
   sampling_session_id: str | None = None
 
 
+class SaveWeightsExternal(Command):
+  op: Literal["save_weights_external"] = "save_weights_external"
+  path: str
+  ttl_seconds: int | None = None
+  age_encryption_recipients: list[str] | None = None
+
+
 class DeleteModel(Command):
   """Free a job's adapter on a trainer that other jobs keep using."""
 
@@ -116,6 +123,7 @@ TrainingCommand = Annotated[
   | SaveState
   | LoadWeights
   | SaveWeightsForSampler
+  | SaveWeightsExternal
   | DeleteModel
   | Shutdown,
   Field(discriminator="op"),

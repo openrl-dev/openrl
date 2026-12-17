@@ -14,6 +14,7 @@ class CommandWireFormatTest(unittest.TestCase):
       commands.SaveState(request_id="r", model_id="m", state_path="/ckpt", include_optimizer=True, kind="weights"),
       commands.LoadWeights(request_id="r", model_id="m", state_path="/ckpt"),
       commands.SaveWeightsForSampler(request_id="r", model_id="m", alias="final", sampling_session_id="tinker://m/sampler_weights/sampler-0"),
+      commands.SaveWeightsExternal(request_id="r", model_id="m", path="/ckpt/external", ttl_seconds=3600),
       commands.Shutdown(model_id="m"),
     ):
       with self.subTest(op=command.op):

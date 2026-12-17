@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -258,6 +259,91 @@ class ApiServerPathTest(ApiServerTest):
 
   def test_checkpoint_state_paths_accept_explicit_output_directories(self) -> None:
     self.assertEqual(api_server.checkpoint_state_path("job-a", "/mnt/checkpoints/final"), "/mnt/checkpoints/final")
+
+
+class ExternalWeightsTest(ApiServerTest):
+  def test_save_weights_external_queues_a_save_state_under_its_own_subtree(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      self.post("save_weights_external", {"model_id": "job-a", "path": "ckpt-1", "ttl_seconds": 600})
+      queued = self.queued()
+      self.assertEqual(queued[0]["op"], "save_weights_external")
+      self.assertEqual(queued[0]["payload"]["path"], os.path.join(tmp_dir, "checkpoints", "job-a", "external_weights", "ckpt-1"))
+      self.assertEqual(queued[0]["payload"]["ttl_seconds"], 600)
+      saved = api_server.translate_future_result({"type": "external_weights_saved", "path": queued[0]["payload"]["path"], "size_bytes": 123})
+    self.assertEqual(saved, {"type": "save_weights_external", "path": "tinker://job-a/external_weights/ckpt-1"})
+
+  def test_save_weights_external_refuses_age_encryption(self) -> None:
+    # queued() blocks until something is enqueued, so it can't assert "nothing was queued" here;
+    # the 501 (raised before the route calls enqueue) is the proof.
+    response = self.post("save_weights_external", {"model_id": "job-a", "path": "ckpt-1", "age_encryption_recipients": ["age1..."]})
+    self.assertEqual(response.status_code, 501)
+
+  def test_external_weights_dir_is_model_scoped(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      self.assertEqual(
+        api_server.external_weights_dir("job-a", "ckpt-1"),
+        os.path.join(tmp_dir, "checkpoints", "job-a", "external_weights", "ckpt-1"),
+      )
+      state_dir = os.path.join(tmp_dir, "checkpoints", "job-a", "external_weights", "ckpt-1")
+      self.assertEqual(api_server.tinker_external_weights_path(state_dir), "tinker://job-a/external_weights/ckpt-1")
+      self.assertEqual(api_server.tinker_external_weights_path("/elsewhere/ckpt-1"), "/elsewhere/ckpt-1")
+
+  def test_external_weights_urls_404s_for_a_missing_checkpoint(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      response = self.client.get("/api/v1/training_runs/job-a/checkpoints/never/external_weights_urls")
+    self.assertEqual(response.status_code, 404)
+
+  def test_external_weights_urls_sign_and_serve_every_saved_file(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      checkpoint_dir = api_server.external_weights_dir("job-a", "ckpt-1")
+      os.makedirs(checkpoint_dir)
+      with open(os.path.join(checkpoint_dir, "adapter_model.safetensors"), "wb") as f:
+        f.write(b"weights")
+
+      listing = self.client.get("/api/v1/training_runs/job-a/checkpoints/ckpt-1/external_weights_urls").json()
+      self.assertEqual(list(listing["urls"].keys()), ["adapter_model.safetensors"])
+
+      download = self.client.get(listing["urls"]["adapter_model.safetensors"])
+      self.assertEqual(download.status_code, 200)
+      self.assertEqual(download.content, b"weights")
+
+  def test_external_weights_download_refuses_a_tampered_signature(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      checkpoint_dir = api_server.external_weights_dir("job-a", "ckpt-1")
+      os.makedirs(checkpoint_dir)
+      with open(os.path.join(checkpoint_dir, "f.bin"), "wb") as f:
+        f.write(b"data")
+      listing = self.client.get("/api/v1/training_runs/job-a/checkpoints/ckpt-1/external_weights_urls").json()
+      tampered = listing["urls"]["f.bin"].replace("sig=", "sig=tampered")
+
+      response = self.client.get(tampered)
+    self.assertEqual(response.status_code, 403)
+
+  def test_external_weights_download_refuses_an_expired_url(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      checkpoint_dir = api_server.external_weights_dir("job-a", "ckpt-1")
+      os.makedirs(checkpoint_dir)
+      with open(os.path.join(checkpoint_dir, "f.bin"), "wb") as f:
+        f.write(b"data")
+      sig = api_server._sign_external_weights_download("job-a", "ckpt-1", "f.bin", expires=1)
+
+      response = self.client.get(
+        "/api/v1/external_weights_download", params={"model_id": "job-a", "checkpoint_id": "ckpt-1", "path": "f.bin", "expires": 1, "sig": sig}
+      )
+    self.assertEqual(response.status_code, 403)
+
+  def test_external_weights_download_refuses_escaping_the_checkpoint_directory(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      checkpoint_dir = api_server.external_weights_dir("job-a", "ckpt-1")
+      os.makedirs(checkpoint_dir)
+      expires = int(time.time()) + 3600
+      for path in ("../../etc/passwd", "/etc/passwd"):
+        sig = api_server._sign_external_weights_download("job-a", "ckpt-1", path, expires)
+        response = self.client.get(
+          "/api/v1/external_weights_download",
+          params={"model_id": "job-a", "checkpoint_id": "ckpt-1", "path": path, "expires": expires, "sig": sig},
+        )
+        self.assertEqual(response.status_code, 400, path)
 
 
 class ProtobufWireTest(unittest.TestCase):

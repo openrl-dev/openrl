@@ -10,8 +10,8 @@ discovered method
 with small fixture arguments, and records whether the call succeeds before
 the probe timeout.
 
-- Supported methods: 45
-- Unsupported methods: 61
+- Supported methods: 48
+- Unsupported methods: 58
 
 ## Supported Methods
 
@@ -30,6 +30,7 @@ the probe timeout.
 - `get_base_model_async`
 - `get_sampler_handle`
 - `get_telemetry`
+- `get_tokenizer`
 - `on_queue_state_change`
 - `sample`
 - `sample_async`
@@ -69,6 +70,8 @@ the probe timeout.
 - `save_state_async`
 - `save_weights_and_get_sampling_client`
 - `save_weights_and_get_sampling_client_async`
+- `save_weights_external`
+- `save_weights_external_async`
 - `save_weights_for_sampler`
 - `save_weights_for_sampler_async`
 
@@ -135,7 +138,6 @@ the probe timeout.
 
 - `create`
 - `from_sampler_handle`
-- `get_tokenizer`
 
 ### ServiceClient
 
@@ -147,5 +149,3 @@ the probe timeout.
 
 - `forward_backward_custom`
 - `forward_backward_custom_async`
-- `save_weights_external`
-- `save_weights_external_async`

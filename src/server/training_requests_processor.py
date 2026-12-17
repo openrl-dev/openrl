@@ -85,6 +85,15 @@ def older_versions(path: str, keep: int) -> list[str]:
   return versions[: max(0, len(versions) - keep)]
 
 
+def _dir_size_bytes(path: str) -> int:
+  """Total size of the files saved under `path`, for the save_weights_external response."""
+  total = 0
+  for root, _dirs, files in os.walk(path):
+    for name in files:
+      total += os.path.getsize(os.path.join(root, name))
+  return total
+
+
 # How long, after the batch a turn was taken for, a time-sliced trainer keeps taking requests that queued for its model
 # before it releases the GPU. Requests that arrive while the turn waits or runs (an optim_step sent right after its forward_backward) join it
 # instead of waiting for a turn of their own behind every other worker on the GPU. 0 turns the drain off.
@@ -440,6 +449,11 @@ class TrainingRequestsProcessor:
         kwargs = {"config": command.full_config} if command.full_config is not None else {}
         await asyncio.to_thread(self.worker.load_from_state, command.model_id, command.state_path, command.restore_optimizer, **kwargs)
         return {"path": command.state_path, "model_id": command.model_id, "type": "weights_loaded"}
+      case commands.SaveWeightsExternal():
+        result = await asyncio.to_thread(self.worker.save_state, command.model_id, command.path, False, "external")
+        path = result.get("path", command.path)
+        size_bytes = await asyncio.to_thread(_dir_size_bytes, path)
+        return {"path": path, "size_bytes": size_bytes, "type": "external_weights_saved", **self.save_metrics()}
       case commands.SaveWeightsForSampler():
         ref = command.path or command.sampling_session_id
         checkpoint = await asyncio.to_thread(self.worker.save_for_sampler, command.model_id, command.alias, ref)
