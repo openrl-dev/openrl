@@ -240,8 +240,10 @@ The API server serves a read-only inventory of runs at
 `/api/v1/inspect/inventory`, a run's logs at
 `/api/v1/inspect/logs?run_id=<id>`, and the [cluster dashboard](dashboard.md) at
 `/dashboard`. `/api/v1/inspect/activity` shows which
-`Workload`s held which GPUs in a time window, and `/api/v1/inspect/query` reads
-those GPUs' DCGM metrics. See `/docs` for their fields.
+`Workload`s held which GPUs in a time window, `/api/v1/inspect/now` serves each
+live worker's current phase, active op, and in-flight sampling runs uncached,
+and `/api/v1/inspect/query` reads those GPUs' DCGM metrics. See `/docs` for
+their fields.
 
 `placements` lists the `Workload`s that hold GPUs now, from their status in
 Kubernetes. Each entry has the node, pod, GPU UUIDs, `placed_at` in Unix
