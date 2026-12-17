@@ -25,10 +25,11 @@ Naive implementations pay a heavy tax at all three stages. Below, we walk throug
 
 From the user side, enabling Score Centering takes two API calls:
 
-```python {hl_lines=[6,12]}
+```python {hl_lines=[7,13]}
 # Stage 1 & 2: Sample and cache top-K logprobs server-side
 resp = await sampling_client.sample_async(
-  prompt=prompt, num_samples=8,
+  prompt=prompt,
+  num_samples=8,
   sampling_params=SamplingParams(max_tokens=4096),
   topk_sample_logprobs=32,
   record_stability_info=True,  # caches top-K server-side
@@ -59,9 +60,7 @@ if not sp_kwargs.get("stop"):
   sp_kwargs["detokenize"] = False
 if topk_k > 0 and hasattr(SamplingParams, "flat_logprobs"):
   sp_kwargs["flat_logprobs"] = True
-params = SamplingParams(
-  **sp_kwargs, output_kind=RequestOutputKind.FINAL_ONLY
-)
+params = SamplingParams(**sp_kwargs, output_kind=RequestOutputKind.FINAL_ONLY)
 ```
 
 Switching to vLLM's flat logprobs format eliminates the CPU serialization bottleneck and restores generation latency to within 2% of the no-SC baseline:
@@ -109,18 +108,10 @@ Materializing full `[T, V]` logits in `float32` for long CoT sequences and large
 ```python
 logits = head(hidden).float()
 if top_p < 1.0 or temperature != 1.0:
-  logits = losses.apply_top_p(
-    logits, top_p=top_p, temperature=temperature
-  )
+  logits = losses.apply_top_p(logits, top_p=top_p, temperature=temperature)
 lse = torch.logsumexp(logits, dim=-1)
-target_lp = (
-  logits.gather(dim=-1, index=target_token_ids.unsqueeze(-1))
-  .squeeze(-1)
-  - lse
-)
-topk_lp = (
-  logits.gather(dim=-1, index=topk_token_ids) - lse.unsqueeze(-1)
-)
+target_lp = logits.gather(dim=-1, index=target_token_ids.unsqueeze(-1)).squeeze(-1) - lse
+topk_lp = logits.gather(dim=-1, index=topk_token_ids) - lse.unsqueeze(-1)
 ```
 
 With the trainer's top-K log-probabilities in hand, `compute_score_center` computes the detached weights over the top-K tokens and the remaining tail probability mass, then subtracts the zero-value centering term from the loss:
@@ -133,9 +124,7 @@ q_tail = (1.0 - q.sum(dim=-1)).clamp_min(0.0)
 ...
 coef = q_weighted - tail_weight_over_p.unsqueeze(-1) * p
 score_center = (coef.detach() * masked_trainer_lp).sum(dim=-1)
-effective_ratio = effective_ratio - (
-  score_center - score_center.detach()
-)
+effective_ratio = effective_ratio - (score_center - score_center.detach())
 ```
 
 Because we detach the Score Centering coefficients, this adds only *O*(*T* &middot; *K*) operations to the overall step.
