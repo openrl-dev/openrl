@@ -324,6 +324,23 @@ class TestTrainerOptimizerCorrectness(unittest.TestCase):
       self.assertEqual(worker.save_state("job-a", "/tmp/x", include_optimizer=True), {"path": "delta"})
     delta.assert_called_once()
 
+  def test_fft_save_state_for_an_external_export_writes_a_full_checkpoint_even_under_delta(self) -> None:
+    # An external consumer has no base checkpoint to apply a delta against, so save_weights_external
+    # (kind="external") must always get the same full HuggingFace save other non-sampler kinds get,
+    # regardless of the server's weight_sync strategy.
+    worker = FFTTrainingWorker()
+    worker.model = _FullModelStub([])
+    worker.model.save_pretrained = lambda path: None
+    worker.tokenizer = None
+    worker.cpu_offload = False
+    worker.weight_sync_cfg.strategy = "delta"
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(worker, "save_state_delta") as delta:
+      state_dir = os.path.join(tmp_dir, "ext-1")
+      worker.save_state("job-a", state_dir, kind="external")
+      with open(os.path.join(state_dir, "metadata.json")) as f:
+        self.assertEqual(json.load(f)["kind"], "external")
+    delta.assert_not_called()
+
   def test_fft_save_state_skips_the_optimizer_until_fft_resume_exists(self) -> None:
     param = torch.nn.Parameter(torch.tensor([1.0]))
     worker = FFTTrainingWorker()

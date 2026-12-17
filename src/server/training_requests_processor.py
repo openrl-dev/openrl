@@ -85,6 +85,24 @@ def older_versions(path: str, keep: int) -> list[str]:
   return versions[: max(0, len(versions) - keep)]
 
 
+def _dir_size_bytes(path: str) -> int:
+  """Total size of the files saved under `path`, for the save_weights_external response."""
+  total = 0
+  for root, _dirs, files in os.walk(path):
+    for name in files:
+      total += os.path.getsize(os.path.join(root, name))
+  return total
+
+
+def external_weights_liveness_key(checkpoint_dir: str) -> str:
+  """StateStore key api_server.py's get_external_weights_urls/download routes check to decide
+  whether a save_weights_external() checkpoint has outlived its ttl_seconds. Written once, at save
+  time, with that same ttl_seconds (None if the caller didn't pass one, so it never expires) — its
+  absence afterwards unambiguously means "expired", not "never recorded", since every
+  save_weights_external save writes one."""
+  return f"open_rl:external_weights_live:{checkpoint_dir}"
+
+
 # How long, after the batch a turn was taken for, a time-sliced trainer keeps taking requests that queued for its model
 # before it releases the GPU. Requests that arrive while the turn waits or runs (an optim_step sent right after its forward_backward) join it
 # instead of waiting for a turn of their own behind every other worker on the GPU. 0 turns the drain off.
@@ -289,7 +307,7 @@ class TrainingRequestsProcessor:
         await self.process_request(request)
       return
 
-    save_ops = {"save_state", "save_weights_for_sampler"}
+    save_ops = {"save_state", "save_weights_external", "save_weights_for_sampler"}
     gpu_reqs = [r for r in requests if r.get("op") not in save_ops]
     save_reqs = [r for r in requests if r.get("op") in save_ops]
 
@@ -440,6 +458,19 @@ class TrainingRequestsProcessor:
         kwargs = {"config": command.full_config} if command.full_config is not None else {}
         await asyncio.to_thread(self.worker.load_from_state, command.model_id, command.state_path, command.restore_optimizer, **kwargs)
         return {"path": command.state_path, "model_id": command.model_id, "type": "weights_loaded"}
+      case commands.SaveWeightsExternal():
+        if self.state is None:
+          self.state = get_state_store()
+        # Written before save_state runs, not after: a concurrent get_external_weights_urls or
+        # download request that lands mid-save sees the marker already there (not "expired") rather
+        # than racing the still-running save to reap a directory that is only partially written. A
+        # request that lands before this line finds no directory yet and 404s normally — nothing on
+        # disk exists for it to delete. ttl_seconds then counts from save start, not save completion.
+        await self.state.set_value(external_weights_liveness_key(command.path), "1", ttl_seconds=command.ttl_seconds)
+        result = await asyncio.to_thread(self.worker.save_state, command.model_id, command.path, False, "external")
+        path = result.get("path", command.path)
+        size_bytes = await asyncio.to_thread(_dir_size_bytes, path)
+        return {"path": path, "size_bytes": size_bytes, "type": "external_weights_saved", **self.save_metrics()}
       case commands.SaveWeightsForSampler():
         ref = command.path or command.sampling_session_id
         checkpoint = await asyncio.to_thread(self.worker.save_for_sampler, command.model_id, command.alias, ref)

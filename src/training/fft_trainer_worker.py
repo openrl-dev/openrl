@@ -231,7 +231,9 @@ class FFTTrainingWorker(BaseTrainerWorker):
     # Under the delta strategy save_state writes the sparse delta the sampler
     # consumes. load_from_state cannot open it, so FFT is not resumable yet.
     # A sampler save that no replica could apply the delta on is written in full.
-    if self.weight_sync_cfg.strategy == "delta" and (kind != "sampler" or self.delta_from):
+    # An external save has no base on the other end to apply a delta against, so it always gets
+    # the full HuggingFace checkpoint below, regardless of the server's weight-sync strategy.
+    if kind != "external" and self.weight_sync_cfg.strategy == "delta" and (kind != "sampler" or self.delta_from):
       if kind != "sampler":
         logger.warning("save_state for %s under the delta strategy writes a delta, not a resumable checkpoint", model_id)
       return self.save_state_delta(model_id=model_id, state_path=state_path, kind=kind)

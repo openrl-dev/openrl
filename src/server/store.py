@@ -272,6 +272,13 @@ class StateStore(ABC):
     pass
 
   @abstractmethod
+  async def set_value_if_absent(self, key: str, value: str) -> str:
+    """Atomically store value at key unless a value is already there, so concurrent callers (e.g. every
+    replica of a multi-process API server) converge on whichever one won the race. Returns the value now
+    live at key: `value` if this call won, or whatever another caller already set."""
+    pass
+
+  @abstractmethod
   async def get_value(self, key: str) -> str | None:
     """Fetch a string value by key."""
     pass
@@ -344,6 +351,13 @@ class InMemoryStateStore(StateStore):
     if ttl_seconds is not None:
       self.expiries[key] = time.monotonic() + ttl_seconds
 
+  async def set_value_if_absent(self, key: str, value: str) -> str:
+    existing = self.get_value_sync(key)
+    if existing is not None:
+      return existing
+    await self.set_value(key, value)
+    return value
+
   async def get_value(self, key: str) -> str | None:
     return self.get_value_sync(key)
 
@@ -404,6 +418,12 @@ class RedisStateStore(StateStore):
 
   async def set_value(self, key: str, value: str, ttl_seconds: float | None = None) -> None:
     await self.redis.set(key, value, px=None if ttl_seconds is None else int(ttl_seconds * 1000))
+
+  async def set_value_if_absent(self, key: str, value: str) -> str:
+    # SET ... NX GET is one round trip: it sets and returns None when key was absent, or leaves the
+    # existing value alone and returns it when some other replica already won this race.
+    existing = await self.redis.set(key, value, nx=True, get=True)
+    return value if existing is None else existing
 
   async def get_value(self, key: str) -> str | None:
     return await self.redis.get(key)

@@ -156,6 +156,14 @@ class RedisFutureTest(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(await self.state.set_members("s"), {"b"})
     self.assertEqual(await self.state.set_members("missing"), set())
 
+  async def test_set_value_if_absent_converges_concurrent_writers_on_one_value(self) -> None:
+    first = await self.state.set_value_if_absent("secret", "a")
+    second = await self.state.set_value_if_absent("secret", "b")
+
+    self.assertEqual(first, "a")
+    self.assertEqual(second, "a")
+    self.assertEqual(await self.state.get_value("secret"), "a")
+
   async def test_scan_values_returns_live_values_under_a_prefix(self) -> None:
     await self.state.set_value("open_rl:model_meta:a", "1")
     await self.state.set_value("open_rl:model_meta:b", "2")
@@ -216,6 +224,14 @@ class InMemoryStoreTest(unittest.IsolatedAsyncioTestCase):
     await self.state.remove_from_set("s", "a")
     self.assertEqual(await self.state.set_members("s"), {"b"})
     self.assertEqual(await self.state.set_members("missing"), set())
+
+  async def test_set_value_if_absent_converges_concurrent_writers_on_one_value(self) -> None:
+    first = await self.state.set_value_if_absent("secret", "a")
+    second = await self.state.set_value_if_absent("secret", "b")
+
+    self.assertEqual(first, "a")
+    self.assertEqual(second, "a")
+    self.assertEqual(await self.state.get_value("secret"), "a")
 
   async def test_scan_values_returns_live_values_under_a_prefix(self) -> None:
     await self.state.set_value("open_rl:model_meta:a", "1")

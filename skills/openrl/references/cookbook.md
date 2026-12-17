@@ -30,7 +30,7 @@ what is true on OpenRL instead.
 | choose from the model lineup; prefer MoE because cost scales with active parameters | Any Hugging Face model id the cluster can load; the first use downloads it there. `get_server_capabilities` -> `openrl.models.examples` names the ones the examples use. No Inkling. The cost is your cluster's GPU time, not tokens |
 | `tinker run list`; `tinker checkpoint list`, `info`, `publish`, `set-ttl`, `delete`; `rest.list_user_checkpoints()` | Not implemented. `tinker://` paths work as described: `save_state` returns `tinker://<model_id>/weights/<name>`, `save_weights_for_sampler` returns `tinker://<model_id>/sampler_weights/<name>`, and both load through `load_state`, `create_training_client_from_state` and `create_sampling_client`. Keep the paths your run printed, or read `checkpoints.jsonl` in the log directory; there is nothing to list. `GET /api/v1/list_adapters` lists saved LoRA adapter directories |
 | a recipe resumes by listing checkpoints | Pass the `tinker://` path explicitly, or set `save_every=0` unless you have verified resume on your server |
-| `weights.download(tinker_path=...)`, `tinker checkpoint download`, `push-hf` | Not implemented. The files are on the API server's `OPEN_RL_TMP_DIR`, the shared volume on Kubernetes; copy them out of the api-server pod or ask the platform owner for the mount. `weights.build_hf_model` and `build_lora_adapter` then work on the copied adapter directory |
+| `weights.download(tinker_path=...)`, `tinker checkpoint download`, `push-hf` | Not implemented. The files are on the API server's `OPEN_RL_TMP_DIR`, the shared volume on Kubernetes; copy them out of the api-server pod or ask the platform owner for the mount. `weights.build_hf_model` and `build_lora_adapter` then work on the copied adapter directory. `save_weights_external` + `get_external_weights_urls` is implemented and is the supported way to fetch a checkpoint without pod access, see below |
 | HTTP 402 is billing, 429 is the rate limit | Neither happens. A 400 that names an `openrl.*` setting is OpenRL's, see `runbook.md` |
 | "Is Tinker down?": run the smoke test | `GET /api/v1/healthz`, then `get_server_capabilities` and read the `openrl` key. No status page; the platform owner has the API server log |
 | `Session heartbeat failed` means the SDK thread is blocked (GIL contention) | On a laptop it usually means the port-forward dropped. Check `healthz` through the client's URL first; if that is fine, follow the `debug` skill. The server releases the workers 120 s after the last heartbeat, see `lifecycle.md` |
@@ -46,11 +46,23 @@ calling every public SDK method:
   `create_training_client_from_state` (with and without optimizer), `get_server_capabilities`.
 - `TrainingClient`: `forward`, `forward_backward`, `optim_step`, `save_state`, `load_state`
   (with and without optimizer), `save_weights_for_sampler`,
-  `save_weights_and_get_sampling_client`, `create_sampling_client`, `get_info`, `get_tokenizer`.
+  `save_weights_and_get_sampling_client`, `create_sampling_client`, `get_info`, `get_tokenizer`,
+  `save_weights_external`.
 - `SamplingClient`: `sample`, `compute_logprobs`, `get_base_model`, `get_tokenizer`.
+- `RestClient`: `get_external_weights_urls`. Pass the `tinker_path` returned by `save_weights_external`
+  (it lives on `RestClient`, not `TrainingClient`, in the pinned 0.41.0 SDK).
 
-Not supported: the `RestClient` checkpoint listing, deletion, archive and publish calls, and
+Not supported: the `RestClient` checkpoint listing, deletion, archive and publish calls,
+`external_weights_upload_start`/`external_weights_upload_finish` (client-to-server uploads), and
 the session, billing and audit APIs.
+
+`save_weights_external` saves the same HuggingFace-format checkpoint `save_state` does, under its
+own `tinker://<model_id>/external_weights/<name>` path so it is never picked up by `load_state` or
+the sampler. `get_external_weights_urls` returns one signed, time-limited download URL per file
+(`OPEN_RL_EXTERNAL_WEIGHTS_URL_TTL_SECONDS`, default 1 hour); set
+`OPEN_RL_EXTERNAL_WEIGHTS_SECRET` to a shared value if the API server runs as more than one
+process, or URLs signed by one process will not verify on another. `age_encryption_recipients` is
+refused with a 501; nothing is encrypted at rest.
 
 Full fine-tuning is a setting, not a different client: `openrl.fine_tuning_type=full` on the
 session or the model. The old `x-open-rl-fine-tuning-type` header is refused with a 400
