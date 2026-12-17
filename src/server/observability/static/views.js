@@ -324,7 +324,7 @@ function renderRunLogs(run, range, allLogs) {
   const match = view.q ? new RegExp(`(${escapeRegExp(view.q)})`, "i") : null;
   const shown = records.toReversed();
   const paging = logsState.pending && view.end !== null;
-  const sourceName = logsState.data?.source?.startsWith("cloud-logging") ? "Cloud Logging" : logsState.data?.source || "Logs";
+  const sourceName = { "cloud-logging": "Cloud Logging", loki: "Loki" }[logsState.data?.source?.split(":")[0]] || logsState.data?.source || "Logs";
   const status = [
     sourceName,
     records.length || !logsState.error ? `${records.length.toLocaleString()} ${records.length === 1 ? "record" : "records"}` : "",
