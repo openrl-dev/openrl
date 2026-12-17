@@ -18,7 +18,8 @@ from opentelemetry import propagate, trace
 
 from accel_timeslicer.time_slicer import TimeSlicerClient, time_slicer_client_from_env, time_slicing_enabled, workload_from_env
 from accel_timeslicer.workload import TRAINER_CLAIM, local_workload_name
-from server.lora_snapshots import freeze_adapter, lora_sampler_names_key
+from server.checkpoints import delete_checkpoint, record_checkpoint
+from server.lora_snapshots import freeze_adapter, lora_sampler_names_key, snapshot_name, snapshot_root
 from server.model_metadata import get_model_metadata
 from server.sampling_store import SamplingStore
 from server.store import RedisStore, RequestStore, StateStore, get_state_store, get_store
@@ -410,7 +411,23 @@ class TrainingRequestsProcessor:
         return result
       case commands.SaveState():
         result = await asyncio.to_thread(self.worker.save_state, command.model_id, command.state_path, command.include_optimizer, command.kind)
-        return {"path": result.get("path", command.state_path), "type": "state_saved", **self.save_metrics()}
+        path = result.get("path", command.state_path)
+        if command.kind == "weights" and is_primary():
+          # Only a "weights" save lands under checkpoints/<model>/weights/, the layout the
+          # tinker checkpoint list/info commands show; other kinds are internal handoff saves.
+          if self.state is None:
+            self.state = get_state_store()
+          name = os.path.basename(path)
+          await record_checkpoint(
+            self.state,
+            command.model_id,
+            "training",
+            f"weights/{name}",
+            f"tinker://{command.model_id}/weights/{name}",
+            path,
+            self.worker.base_model_name,
+          )
+        return {"path": path, "type": "state_saved", **self.save_metrics()}
       case commands.LoadWeights():
         kwargs = {"config": command.full_config} if command.full_config is not None else {}
         await asyncio.to_thread(self.worker.load_from_state, command.model_id, command.state_path, command.restore_optimizer, **kwargs)
@@ -419,6 +436,19 @@ class TrainingRequestsProcessor:
         ref = command.path or command.sampling_session_id
         checkpoint = await asyncio.to_thread(self.worker.save_for_sampler, command.model_id, command.alias, ref)
         if checkpoint:
+          if is_primary():
+            if self.state is None:
+              self.state = get_state_store()
+            name = os.path.basename(checkpoint)
+            await record_checkpoint(
+              self.state,
+              command.model_id,
+              "sampler",
+              f"sampler_weights/{name}",
+              f"tinker://{command.model_id}/sampler_weights/{name}",
+              checkpoint,
+              self.worker.base_model_name,
+            )
           await self.drop_old_checkpoints(command.model_id, checkpoint)
         elif is_primary() and ref and (command.path or self.sampling is not None):
           # A sampler serves a LoRA save by its reference, so the adapter is frozen under that name.
@@ -429,6 +459,9 @@ class TrainingRequestsProcessor:
             if self.state is None:
               self.state = get_state_store()
             await self.state.add_to_set(lora_sampler_names_key(command.model_id), command.path)
+            checkpoint_id = command.path[len(f"tinker://{command.model_id}/") :]
+            snapshot_dir = str(snapshot_root() / snapshot_name(command.path))
+            await record_checkpoint(self.state, command.model_id, "sampler", checkpoint_id, command.path, snapshot_dir, self.worker.base_model_name)
         return {"path": command.path, "sampling_session_id": command.sampling_session_id, "type": "sampler_weights_saved", **self.save_metrics()}
       case commands.DeleteModel():
         await asyncio.to_thread(self.worker.delete_model, command.model_id)
@@ -451,6 +484,10 @@ class TrainingRequestsProcessor:
     for path in older:
       shutil.rmtree(path, ignore_errors=True)
     if older:
+      if self.state is None:
+        self.state = get_state_store()
+      for path in older:
+        await delete_checkpoint(self.state, model_id, f"sampler_weights/{os.path.basename(path)}")
       print(f"[Trainer] Removed {len(older)} sampler weight versions older than the newest {SAMPLER_VERSIONS_KEPT}")
 
 

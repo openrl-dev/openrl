@@ -896,20 +896,16 @@ class TrainingRunsTest(ApiServerTest):
 
 
 class CheckpointListingTest(ApiServerTest):
-  def setUp(self) -> None:
-    super().setUp()
-    self.tmp_dir = self.enterContext(tempfile.TemporaryDirectory())
-    self.enterContext(patch.object(checkpoints, "TMP_DIR", self.tmp_dir))
-
   def put_model(self, model_id: str, base_model: str, fine_tuning_type: str = "lora") -> None:
     meta = json.dumps({"base_model": base_model, "fine_tuning_type": fine_tuning_type})
     asyncio.run(api_server.state.set_value(f"open_rl:model_meta:{model_id}", meta))
 
   def write_training_weights(self, model_id: str, name: str, base_model: str) -> None:
-    state_dir = os.path.join(self.tmp_dir, "checkpoints", model_id, "weights", name)
-    os.makedirs(state_dir, exist_ok=True)
-    with open(os.path.join(state_dir, "metadata.json"), "w") as f:
-      json.dump({"base_model": base_model}, f)
+    asyncio.run(
+      checkpoints.record_checkpoint(
+        api_server.state, model_id, "training", f"weights/{name}", f"tinker://{model_id}/weights/{name}", "/nonexistent", base_model
+      )
+    )
 
   def test_list_run_checkpoints_404s_for_unknown_run(self) -> None:
     resp = self.get("training_runs/model-missing/checkpoints")

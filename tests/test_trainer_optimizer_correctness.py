@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 import torch
 
+from server.store import InMemoryStateStore
+
 
 def _load_trainer_modules():
   stubs = {
@@ -488,6 +490,7 @@ class TestTrainingRequestsProcessorFullMode(unittest.IsolatedAsyncioTestCase):
 
     with patch.dict(os.environ, {"OPEN_RL_TMP_DIR": "/tmp/open-rl-test", "REDIS_URL": "redis://localhost:6379"}):
       processor = training_requests_processor_module.TrainingRequestsProcessor(store, worker, "model-a", time_slicer=time_slicer)
+      processor.state = InMemoryStateStore()
       await processor.process_request(
         {
           "request_id": "req-a",
@@ -526,6 +529,7 @@ class TestTrainingRequestsProcessorFullMode(unittest.IsolatedAsyncioTestCase):
     time_slicer = _TimeSlicerStub()
     with patch.dict(os.environ, {"OPEN_RL_TMP_DIR": "/tmp/open-rl-test", "REDIS_URL": "redis://localhost:6379"}):
       processor = training_requests_processor_module.TrainingRequestsProcessor(store, worker, "model-a", time_slicer=time_slicer)
+      processor.state = InMemoryStateStore()
       await processor.process_request(
         {
           "request_id": "req-a",

@@ -6,6 +6,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from server import checkpoints
 from server import training_requests_processor as trp
 from server.lora_snapshots import lora_sampler_names_key, snapshot_name, snapshot_root
 from server.model_metadata import TrainingModelMetadata, persist_model_metadata
@@ -56,6 +57,7 @@ class SamplerWeightRotationTest(unittest.TestCase):
     ):
       worker = RecordingWorker()
       proc = trp.TrainingRequestsProcessor(InMemoryStore(), worker, "run-a", time_slicer=SlicerStub())
+      proc.state = InMemoryStateStore()
       versions = os.path.join(tmp, "sampler_full", "run-a", "sampler_weights")
       for step in range(1, 6):
         command = commands.SaveWeightsForSampler(request_id=f"r{step}", model_id="run-a", path=f"tinker://run-a/sampler_weights/sampler-{step}")
@@ -63,6 +65,8 @@ class SamplerWeightRotationTest(unittest.TestCase):
         time.sleep(0.01)
       self.assertEqual(worker.saves, [f"sampler-{s}" for s in range(1, 6)])
       self.assertEqual(sorted(os.listdir(versions)), ["sampler-3", "sampler-4", "sampler-5"])
+      listed = asyncio.run(checkpoints.list_checkpoints_for_model(proc.state, "run-a"))
+      self.assertEqual({c.checkpoint_id for c in listed}, {"sampler_weights/sampler-3", "sampler_weights/sampler-4", "sampler_weights/sampler-5"})
 
 
 class SinglesProcessLoraSamplerSaveTest(unittest.TestCase):
