@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from server import api_server
 from server.store import InMemoryStateStore, InMemoryStore
+from server.training_requests_processor import external_weights_liveness_key
 from server.worker_manager import LocalWorkerManager
 from tests.api_client import asgi_client
 from tests.test_session_lifecycle import RuntimeManager
@@ -23,6 +24,9 @@ class ApiServerTest(unittest.TestCase):
   def setUp(self) -> None:
     self.enterContext(patch.object(api_server, "store", InMemoryStore()))
     self.enterContext(patch.object(api_server, "state", InMemoryStateStore()))
+    # Otherwise whichever test runs first to mint one leaves it cached for every test after it,
+    # since the cache is a plain module global independent of the state/store instances above.
+    self.enterContext(patch.object(api_server, "_external_weights_secret_cache", None))
     self.client = TestClient(api_server.app)
 
   def post(self, path: str, body: dict, **kwargs):
@@ -262,6 +266,17 @@ class ApiServerPathTest(ApiServerTest):
 
 
 class ExternalWeightsTest(ApiServerTest):
+  def make_checkpoint(self, model_id: str, checkpoint_id: str, files: dict[str, bytes], ttl_seconds: float | None = None) -> str:
+    """What training_requests_processor.py's SaveWeightsExternal handler leaves behind: the files
+    on disk plus the liveness marker that keeps get_external_weights_urls/download from reaping it."""
+    checkpoint_dir = api_server.external_weights_dir(model_id, checkpoint_id)
+    os.makedirs(checkpoint_dir)
+    for name, content in files.items():
+      with open(os.path.join(checkpoint_dir, name), "wb") as f:
+        f.write(content)
+    asyncio.run(api_server.state.set_value(external_weights_liveness_key(checkpoint_dir), "1", ttl_seconds=ttl_seconds))
+    return checkpoint_dir
+
   def test_save_weights_external_queues_a_save_state_under_its_own_subtree(self) -> None:
     with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
       self.post("save_weights_external", {"model_id": "job-a", "path": "ckpt-1", "ttl_seconds": 600})
@@ -295,10 +310,7 @@ class ExternalWeightsTest(ApiServerTest):
 
   def test_external_weights_urls_sign_and_serve_every_saved_file(self) -> None:
     with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
-      checkpoint_dir = api_server.external_weights_dir("job-a", "ckpt-1")
-      os.makedirs(checkpoint_dir)
-      with open(os.path.join(checkpoint_dir, "adapter_model.safetensors"), "wb") as f:
-        f.write(b"weights")
+      self.make_checkpoint("job-a", "ckpt-1", {"adapter_model.safetensors": b"weights"})
 
       listing = self.client.get("/api/v1/training_runs/job-a/checkpoints/ckpt-1/external_weights_urls").json()
       self.assertEqual(list(listing["urls"].keys()), ["adapter_model.safetensors"])
@@ -309,10 +321,7 @@ class ExternalWeightsTest(ApiServerTest):
 
   def test_external_weights_download_refuses_a_tampered_signature(self) -> None:
     with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
-      checkpoint_dir = api_server.external_weights_dir("job-a", "ckpt-1")
-      os.makedirs(checkpoint_dir)
-      with open(os.path.join(checkpoint_dir, "f.bin"), "wb") as f:
-        f.write(b"data")
+      self.make_checkpoint("job-a", "ckpt-1", {"f.bin": b"data"})
       listing = self.client.get("/api/v1/training_runs/job-a/checkpoints/ckpt-1/external_weights_urls").json()
       tampered = listing["urls"]["f.bin"].replace("sig=", "sig=tampered")
 
@@ -321,11 +330,8 @@ class ExternalWeightsTest(ApiServerTest):
 
   def test_external_weights_download_refuses_an_expired_url(self) -> None:
     with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
-      checkpoint_dir = api_server.external_weights_dir("job-a", "ckpt-1")
-      os.makedirs(checkpoint_dir)
-      with open(os.path.join(checkpoint_dir, "f.bin"), "wb") as f:
-        f.write(b"data")
-      sig = api_server._sign_external_weights_download("job-a", "ckpt-1", "f.bin", expires=1)
+      self.make_checkpoint("job-a", "ckpt-1", {"f.bin": b"data"})
+      sig = asyncio.run(api_server._sign_external_weights_download("job-a", "ckpt-1", "f.bin", expires=1))
 
       response = self.client.get(
         "/api/v1/external_weights_download", params={"model_id": "job-a", "checkpoint_id": "ckpt-1", "path": "f.bin", "expires": 1, "sig": sig}
@@ -334,16 +340,60 @@ class ExternalWeightsTest(ApiServerTest):
 
   def test_external_weights_download_refuses_escaping_the_checkpoint_directory(self) -> None:
     with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
-      checkpoint_dir = api_server.external_weights_dir("job-a", "ckpt-1")
-      os.makedirs(checkpoint_dir)
+      self.make_checkpoint("job-a", "ckpt-1", {})
       expires = int(time.time()) + 3600
       for path in ("../../etc/passwd", "/etc/passwd"):
-        sig = api_server._sign_external_weights_download("job-a", "ckpt-1", path, expires)
+        sig = asyncio.run(api_server._sign_external_weights_download("job-a", "ckpt-1", path, expires))
         response = self.client.get(
           "/api/v1/external_weights_download",
           params={"model_id": "job-a", "checkpoint_id": "ckpt-1", "path": path, "expires": expires, "sig": sig},
         )
         self.assertEqual(response.status_code, 400, path)
+
+  def test_signing_secret_is_shared_across_replicas_via_state_store(self) -> None:
+    # Simulates a second API server replica: a fresh process has no cached secret, but
+    # set_value_if_absent on the (shared, e.g. Redis-backed in production) StateStore converges it
+    # on the one the first replica already minted, instead of generating a competing one.
+    first = asyncio.run(api_server._external_weights_signing_secret())
+    api_server._external_weights_secret_cache = None
+    second = asyncio.run(api_server._external_weights_signing_secret())
+    self.assertEqual(first, second)
+
+  def test_env_secret_overrides_the_state_store_one(self) -> None:
+    with patch.dict(os.environ, {"OPEN_RL_EXTERNAL_WEIGHTS_SECRET": "a-fixed-secret"}):
+      secret = asyncio.run(api_server._external_weights_signing_secret())
+    self.assertEqual(secret, b"a-fixed-secret")
+
+  def test_external_weights_urls_404s_and_reaps_a_checkpoint_past_its_ttl(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      checkpoint_dir = self.make_checkpoint("job-a", "ckpt-1", {"f.bin": b"data"}, ttl_seconds=0.05)
+      time.sleep(0.2)
+
+      response = self.client.get("/api/v1/training_runs/job-a/checkpoints/ckpt-1/external_weights_urls")
+      self.assertEqual(response.status_code, 404)
+      self.assertFalse(os.path.isdir(checkpoint_dir), "expired checkpoint should be reaped from disk, not just hidden")
+
+  def test_external_weights_download_404s_a_checkpoint_past_its_ttl_even_with_a_valid_signature(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      expires = int(time.time()) + 3600
+      sig = asyncio.run(api_server._sign_external_weights_download("job-a", "ckpt-1", "f.bin", expires))
+      self.make_checkpoint("job-a", "ckpt-1", {"f.bin": b"data"}, ttl_seconds=0.05)
+      time.sleep(0.2)
+
+      response = self.client.get(
+        "/api/v1/external_weights_download",
+        params={"model_id": "job-a", "checkpoint_id": "ckpt-1", "path": "f.bin", "expires": expires, "sig": sig},
+      )
+
+    self.assertEqual(response.status_code, 404)
+
+  def test_a_checkpoint_saved_with_no_ttl_never_expires(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      checkpoint_dir = self.make_checkpoint("job-a", "ckpt-1", {"f.bin": b"data"}, ttl_seconds=None)
+
+      response = self.client.get("/api/v1/training_runs/job-a/checkpoints/ckpt-1/external_weights_urls")
+      self.assertEqual(response.status_code, 200)
+      self.assertTrue(os.path.isdir(checkpoint_dir))
 
 
 class ProtobufWireTest(unittest.TestCase):

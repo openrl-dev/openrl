@@ -94,6 +94,15 @@ def _dir_size_bytes(path: str) -> int:
   return total
 
 
+def external_weights_liveness_key(checkpoint_dir: str) -> str:
+  """StateStore key api_server.py's get_external_weights_urls/download routes check to decide
+  whether a save_weights_external() checkpoint has outlived its ttl_seconds. Written once, at save
+  time, with that same ttl_seconds (None if the caller didn't pass one, so it never expires) — its
+  absence afterwards unambiguously means "expired", not "never recorded", since every
+  save_weights_external save writes one."""
+  return f"open_rl:external_weights_live:{checkpoint_dir}"
+
+
 # How long, after the batch a turn was taken for, a time-sliced trainer keeps taking requests that queued for its model
 # before it releases the GPU. Requests that arrive while the turn waits or runs (an optim_step sent right after its forward_backward) join it
 # instead of waiting for a turn of their own behind every other worker on the GPU. 0 turns the drain off.
@@ -453,6 +462,9 @@ class TrainingRequestsProcessor:
         result = await asyncio.to_thread(self.worker.save_state, command.model_id, command.path, False, "external")
         path = result.get("path", command.path)
         size_bytes = await asyncio.to_thread(_dir_size_bytes, path)
+        if self.state is None:
+          self.state = get_state_store()
+        await self.state.set_value(external_weights_liveness_key(path), "1", ttl_seconds=command.ttl_seconds)
         return {"path": path, "size_bytes": size_bytes, "type": "external_weights_saved", **self.save_metrics()}
       case commands.SaveWeightsForSampler():
         ref = command.path or command.sampling_session_id

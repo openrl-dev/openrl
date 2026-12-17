@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import time
 import traceback
 import uuid
@@ -655,41 +656,53 @@ def tinker_external_weights_path(path: str) -> str:
   return path
 
 
-# Dev/single-process fallback only: a secret generated here does not survive a
-# restart and is not shared across replicas, so signed URLs minted by one
-# process fail to validate against another. Set OPEN_RL_EXTERNAL_WEIGHTS_SECRET
-# explicitly for any deployment with more than one API server process.
-_ephemeral_external_weights_secret = secrets.token_bytes(32)
-_warned_ephemeral_external_weights_secret = False
+# OPEN_RL_EXTERNAL_WEIGHTS_SECRET, if set, wins outright (e.g. a secret pulled from a mounted
+# Kubernetes Secret). Otherwise every replica races set_value_if_absent on the same StateStore key:
+# with REDIS_URL set that's shared Redis, so whichever replica's candidate lands first is the one
+# every replica (including the one that lost the race) ends up signing and verifying against. In
+# single-process/no-Redis mode StateStore is in-memory, which is equivalent to the old per-process
+# secret since there is only one process to share it with.
+_EXTERNAL_WEIGHTS_SECRET_KEY = "open_rl:external_weights_signing_secret"
+_external_weights_secret_cache: bytes | None = None
 
 
-def _external_weights_signing_secret() -> bytes:
-  global _warned_ephemeral_external_weights_secret
-  secret = os.getenv("OPEN_RL_EXTERNAL_WEIGHTS_SECRET")
-  if secret:
-    return secret.encode()
-  if not _warned_ephemeral_external_weights_secret:
-    logging.getLogger(__name__).warning(
-      "OPEN_RL_EXTERNAL_WEIGHTS_SECRET is not set; signing external-weights "
-      "download URLs with an ephemeral per-process secret. This is fine for a "
-      "single process, but set the env var explicitly if the API server runs "
-      "as more than one replica, or URLs minted by one will not verify on another."
-    )
-    _warned_ephemeral_external_weights_secret = True
-  return _ephemeral_external_weights_secret
+async def _external_weights_signing_secret() -> bytes:
+  global _external_weights_secret_cache
+  env_secret = os.getenv("OPEN_RL_EXTERNAL_WEIGHTS_SECRET")
+  if env_secret:
+    return env_secret.encode()
+  if _external_weights_secret_cache is None:
+    live = await state.set_value_if_absent(_EXTERNAL_WEIGHTS_SECRET_KEY, secrets.token_hex(32))
+    _external_weights_secret_cache = live.encode()
+  return _external_weights_secret_cache
 
 
-def _sign_external_weights_download(model_id: str, checkpoint_id: str, rel_path: str, expires: int) -> str:
-  secret = _external_weights_signing_secret()
+async def _sign_external_weights_download(model_id: str, checkpoint_id: str, rel_path: str, expires: int) -> str:
+  secret = await _external_weights_signing_secret()
   msg = f"{model_id}/{checkpoint_id}/{rel_path}:{expires}".encode()
   return hmac.new(secret, msg, sha256).hexdigest()
 
 
-def _verify_external_weights_download(model_id: str, checkpoint_id: str, rel_path: str, expires: int, sig: str) -> bool:
+async def _verify_external_weights_download(model_id: str, checkpoint_id: str, rel_path: str, expires: int, sig: str) -> bool:
   if time.time() >= expires:
     return False
-  expected = _sign_external_weights_download(model_id, checkpoint_id, rel_path, expires)
+  expected = await _sign_external_weights_download(model_id, checkpoint_id, rel_path, expires)
   return hmac.compare_digest(expected, sig)
+
+
+async def _reap_external_weights_if_expired(checkpoint_dir: str) -> bool:
+  """True if checkpoint_dir is gone: either it never existed, or save_weights_external's ttl_seconds
+  has elapsed, in which case this deletes it. The liveness marker training_requests_processor writes
+  at save time carries the same ttl_seconds in StateStore, so its absence here means expired, not
+  merely "never recorded" — every save_weights_external save writes one, with or without a ttl."""
+  from server.training_requests_processor import external_weights_liveness_key
+
+  if not os.path.isdir(checkpoint_dir):
+    return True
+  if await state.get_value(external_weights_liveness_key(checkpoint_dir)) is not None:
+    return False
+  shutil.rmtree(checkpoint_dir, ignore_errors=True)
+  return True
 
 
 def base_model_id_from_sampling_ref(model_id: str | None) -> str | None:
@@ -1633,14 +1646,14 @@ async def get_external_weights_urls(model_id: str, checkpoint_id: str, request: 
   """TrainingClient.get_external_weights_urls(). Lists one signed, expiring
   download URL per file in a save_weights_external() checkpoint."""
   checkpoint_dir = external_weights_dir(model_id, checkpoint_id)
-  if not os.path.isdir(checkpoint_dir):
+  if await _reap_external_weights_if_expired(checkpoint_dir):
     raise HTTPException(status_code=404, detail=f"No external-weights checkpoint {checkpoint_id!r} for model {model_id!r}")
   expires = int(time.time()) + EXTERNAL_WEIGHTS_URL_TTL_SECONDS
   urls = {}
   for root, _dirs, files in os.walk(checkpoint_dir):
     for fname in files:
       rel_path = os.path.relpath(os.path.join(root, fname), checkpoint_dir)
-      sig = _sign_external_weights_download(model_id, checkpoint_id, rel_path, expires)
+      sig = await _sign_external_weights_download(model_id, checkpoint_id, rel_path, expires)
       download_path = app.url_path_for("download_external_weights_file")
       urls[rel_path] = (
         f"{str(request.base_url).rstrip('/')}{download_path}"
@@ -1653,8 +1666,10 @@ async def get_external_weights_urls(model_id: str, checkpoint_id: str, request: 
 async def download_external_weights_file(model_id: str, checkpoint_id: str, path: str, expires: int, sig: str):
   """Serves one file named by a get_external_weights_urls() URL. Not part of the tinker client
   surface itself — it is what those signed URLs point at."""
-  if not _verify_external_weights_download(model_id, checkpoint_id, path, expires, sig):
+  if not await _verify_external_weights_download(model_id, checkpoint_id, path, expires, sig):
     raise HTTPException(status_code=403, detail="Invalid or expired download URL")
+  if await _reap_external_weights_if_expired(external_weights_dir(model_id, checkpoint_id)):
+    raise HTTPException(status_code=404, detail="Checkpoint not found or its save_weights_external ttl_seconds has elapsed")
   checkpoint_dir = os.path.realpath(external_weights_dir(model_id, checkpoint_id))
   # The signature covers `path` verbatim, so this also guards against the
   # checkpoint-dir escape ("../../etc/passwd" or an absolute path) that the
