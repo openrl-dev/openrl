@@ -1,8 +1,7 @@
 // Command manager runs the Open-RL placement controller.
 //
-// It watches Workload resources and reconciles each into a DRA
-// ResourceClaim and a worker pod, letting Kubernetes pick the devices and the
-// node. See scheduler/docs/design.md.
+// Each Workload becomes a pod with a DRA claim or a device-plugin
+// resource request. Kubernetes picks the devices and the node.
 package main
 
 import (
@@ -10,12 +9,14 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -45,6 +46,9 @@ func main() {
 		namespace        string
 		deviceClass      string
 		deviceDriver     string
+		gpuResource      string
+		gpuMemoryLabel   string
+		requiredQueue    string
 		retryInterval    time.Duration
 		placementTimeout time.Duration
 		strategy         string
@@ -59,6 +63,9 @@ func main() {
 	flag.StringVar(&namespace, "namespace", env("OPEN_RL_WORKER_NAMESPACE", "openrl-system"), "Namespace holding workers, claims and pods.")
 	flag.StringVar(&deviceClass, "device-class", env("OPEN_RL_DEVICE_CLASS", "gpu.nvidia.com"), "DeviceClass generated claims request.")
 	flag.StringVar(&deviceDriver, "device-driver", env("OPEN_RL_DEVICE_DRIVER", ""), "Driver publishing the ResourceSlices. Defaults to the device class.")
+	flag.StringVar(&gpuResource, "gpu-resource", env("OPEN_RL_GPU_RESOURCE", ""), "Device-plugin extended resource for dedicated GPUs (e.g. nvidia.com/gpu). Empty uses DRA and supports sharing.")
+	flag.StringVar(&gpuMemoryLabel, "gpu-memory-label", env("OPEN_RL_GPU_MEMORY_LABEL", ""), "Optional node label with minimum per-GPU memory in MiB in device-plugin mode (e.g. nvidia.com/gpu.memory). Empty skips memory node affinity.")
+	flag.StringVar(&requiredQueue, "required-queue", env("OPEN_RL_KUEUE_QUEUE", ""), "Only accept workers targeting this LocalQueue. Empty allows any queue or none.")
 	flag.DurationVar(&retryInterval, "retry-interval", envDuration("OPEN_RL_RECONCILE_INTERVAL", 10*time.Second), "How often an unplaced worker is retried.")
 	flag.DurationVar(&placementTimeout, "placement-timeout", envDuration("OPEN_RL_PLACEMENT_TIMEOUT", 15*time.Minute),
 		"How long a worker may go unplaced before the request is declared unsatisfiable. 0 waits forever.")
@@ -76,6 +83,20 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 	setupLog := ctrl.Log.WithName("setup")
 
+	if gpuResource != "" {
+		domain, _, qualified := strings.Cut(gpuResource, "/")
+		if !qualified || strings.HasPrefix(gpuResource, "requests.") || strings.HasSuffix(domain, "kubernetes.io") ||
+			len(validation.IsQualifiedName(gpuResource)) != 0 ||
+			(gpuMemoryLabel != "" && len(validation.IsQualifiedName(gpuMemoryLabel)) != 0) {
+			setupLog.Error(fmt.Errorf("invalid GPU resource %q or memory label %q", gpuResource, gpuMemoryLabel), "check device plugin configuration")
+			os.Exit(1)
+		}
+	}
+	if requiredQueue != "" && (len(requiredQueue) > 63 || len(validation.IsDNS1123Subdomain(requiredQueue)) != 0) {
+		setupLog.Error(fmt.Errorf("invalid required queue %q", requiredQueue), "LocalQueue name must fit a pod label")
+		os.Exit(1)
+	}
+
 	if deviceDriver == "" {
 		deviceDriver = deviceClass
 	}
@@ -89,12 +110,22 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Time-slice seat accounting needs every pod's host memory request.
+	// In device-plugin mode kube-scheduler checks capacity, so a team's
+	// scheduler only needs to watch pods in its own namespace.
+	byObject := map[client.Object]cache.ByObject{
+		&corev1.Node{}: {Label: labels.SelectorFromSet(labels.Set{controller.NodeLabelEnabled: "true"})},
+	}
+	if gpuResource == "" {
+		byObject[&corev1.Pod{}] = cache.ByObject{Namespaces: map[string]cache.Config{cache.AllNamespaces: {}}}
+	}
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Scheme:                 scheme,
-		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
-		HealthProbeBindAddress: probeAddr,
-		LeaderElection:         leaderElection,
-		LeaderElectionID:       "placement.openrl.io",
+		Scheme:                  scheme,
+		Metrics:                 metricsserver.Options{BindAddress: metricsAddr},
+		HealthProbeBindAddress:  probeAddr,
+		LeaderElection:          leaderElection,
+		LeaderElectionNamespace: namespace,
+		LeaderElectionID:        "placement.openrl.io",
 		// Workers, claims, pods and ConfigMaps are all namespaced; nodes and
 		// ResourceSlices are cluster-scoped. Nodes are cached only if the
 		// operator opted them in: placement never reads any other node, and an
@@ -102,12 +133,7 @@ func main() {
 		// cluster to this controller's watch.
 		Cache: cache.Options{
 			DefaultNamespaces: map[string]cache.Config{namespace: {}},
-			ByObject: map[client.Object]cache.ByObject{
-				&corev1.Node{}: {Label: labels.SelectorFromSet(labels.Set{controller.NodeLabelEnabled: "true"})},
-				// Pods from every namespace: the host-memory fit reserves what
-				// system pods and exporters already request on each node.
-				&corev1.Pod{}: {Namespaces: map[string]cache.Config{cache.AllNamespaces: {}}},
-			},
+			ByObject:          byObject,
 		},
 	})
 	if err != nil {
@@ -121,6 +147,9 @@ func main() {
 		Namespace:               namespace,
 		DeviceClass:             deviceClass,
 		DeviceDriver:            deviceDriver,
+		GPUResource:             corev1.ResourceName(gpuResource),
+		GPUMemoryLabel:          gpuMemoryLabel,
+		RequiredQueue:           requiredQueue,
 		TPUMemory:               controller.DefaultTPUMemory,
 		RetryInterval:           retryInterval,
 		PlacementTimeout:        placementTimeout,
@@ -144,7 +173,7 @@ func main() {
 	}
 
 	setupLog.Info("placing workers", "namespace", namespace, "deviceClass", deviceClass, "deviceDriver", deviceDriver,
-		"strategy", strategy, "maxSeatsPerClaim", maxSeats)
+		"gpuResource", gpuResource, "gpuMemoryLabel", gpuMemoryLabel, "requiredQueue", requiredQueue, "strategy", strategy, "maxSeatsPerClaim", maxSeats)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "manager exited")
 		os.Exit(1)

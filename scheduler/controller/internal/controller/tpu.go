@@ -157,7 +157,6 @@ func (r *WorkloadReconciler) ensureTPUPod(ctx context.Context, scope *placementS
 	pod, err := r.basePod(scope.worker, scope.podName, nil)
 	if err == nil {
 		attachTPUChips(pod, scope.worker, shape)
-		attachKueueMetadata(pod, scope.worker)
 	}
 	if err := r.submitPod(ctx, scope.worker, scope.podName, pod, err); err != nil {
 		return placementPhaseResult{}, err
@@ -239,21 +238,13 @@ func attachTPUChips(pod *corev1.Pod, worker *openrlv1alpha1.Workload, shape *pla
 	if reqChips <= 0 {
 		reqChips = shape.DeviceCount
 	}
-	chips := *resource.NewQuantity(int64(reqChips), resource.DecimalSI)
 	name := workerContainerName(worker)
 	for i := range pod.Spec.Containers {
 		c := &pod.Spec.Containers[i]
 		if c.Name != name {
 			continue
 		}
-		if c.Resources.Requests == nil {
-			c.Resources.Requests = corev1.ResourceList{}
-		}
-		if c.Resources.Limits == nil {
-			c.Resources.Limits = corev1.ResourceList{}
-		}
-		c.Resources.Requests[TPUResource] = chips
-		c.Resources.Limits[TPUResource] = chips
+		requestDevices(c, TPUResource, reqChips)
 		if _, hasMemLimit := c.Resources.Limits[corev1.ResourceMemory]; !hasMemLimit {
 			if avail := tpuAvailableHostBytes(shape); avail > 0 && avail >= c.Resources.Requests.Memory().Value() {
 				c.Resources.Limits[corev1.ResourceMemory] = *resource.NewQuantity(avail, resource.BinarySI)

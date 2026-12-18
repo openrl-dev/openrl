@@ -63,7 +63,8 @@ def gpus(node: dict, slices: list[dict]) -> list[dict]:
 
 def gpu_capacity(node: dict, slices: list[dict]) -> int:
   """A node using DRA publishes no nvidia.com/gpu capacity; its GPUs are the devices in its NVIDIA ResourceSlices."""
-  capacity = int((node["status"].get("capacity") or {}).get("nvidia.com/gpu", 0))
+  gpu_resource = os.getenv("OPEN_RL_GPU_RESOURCE", "").strip() or "nvidia.com/gpu"
+  capacity = int((node["status"].get("capacity") or {}).get(gpu_resource, 0))
   return max(capacity, len(gpus(node, slices)))
 
 
@@ -97,11 +98,16 @@ async def kubernetes() -> Cluster:
         errors.append(f"{name} read failed: {exc}")
       return None
 
+  async def resource_slices() -> list[dict] | None:
+    if os.getenv("OPEN_RL_GPU_RESOURCE", "").strip():
+      return []
+    return await items("resourceslices", custom.list_cluster_custom_object, "resource.k8s.io", "v1", "resourceslices")
+
   pods, nodes, workloads, slices = await asyncio.gather(
     items("pods", core.list_namespaced_pod, ns),
     items("nodes", core.list_node),
     items("workloads", custom.list_namespaced_custom_object, "openrl.io", "v1alpha1", ns, "workloads"),
-    items("resourceslices", custom.list_cluster_custom_object, "resource.k8s.io", "v1", "resourceslices"),
+    resource_slices(),
   )
   result: Cluster = {"available": pods is not None, "pods": [], "nodes": [], "workloads": None if workloads is None else [], "errors": errors}
   for pod in pods or []:

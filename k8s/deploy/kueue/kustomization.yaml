@@ -1,0 +1,95 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Deploy into a pre-existing namespace (such as openrl-system or a team
+# namespace) that already holds open-rl-shared-pvc and the target LocalQueue.
+# The platform owns the Namespace, ResourceFlavors, and ClusterQueues.
+namespace: openrl-system
+resources:
+  - ../base
+
+configMapGenerator:
+  - name: open-rl-admission
+    literals:
+      - OPEN_RL_KUEUE_QUEUE=openrl-lq
+      - OPEN_RL_GPU_RESOURCE=nvidia.com/gpu
+
+patches:
+  # Never manage or delete a pre-existing namespace from this overlay.
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: openrl-system
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: open-rl-api-server
+      spec:
+        template:
+          spec:
+            containers:
+              - name: api-server
+                envFrom:
+                  - configMapRef:
+                      name: open-rl-admission
+                env:
+                  - name: OPEN_RL_ENABLE_FFT
+                    value: "true"
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: open-rl-scheduler
+      spec:
+        template:
+          spec:
+            containers:
+              - name: manager
+                envFrom:
+                  - configMapRef:
+                      name: open-rl-admission
+  # The plugin scheduler reads nodes for TPU discovery and dashboard capacity.
+  # It needs no cluster-wide access to pods or ResourceSlices.
+  - target:
+      kind: ClusterRole
+      name: open-rl-fleet-reader
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: open-rl-plugin-node-reader
+      - op: replace
+        path: /rules
+        value:
+          - apiGroups: [""]
+            resources: ["nodes"]
+            verbs: ["get", "list", "watch"]
+  - target:
+      kind: ClusterRoleBinding
+      name: open-rl-fleet-reader
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: open-rl-plugin-node-reader-ns
+      - op: replace
+        path: /roleRef/name
+        value: open-rl-plugin-node-reader
+
+# Derive the ClusterRoleBinding name and service account namespace from this installation.
+replacements:
+  - source:
+      kind: Deployment
+      name: open-rl-scheduler
+      fieldPath: metadata.namespace
+    targets:
+      - select:
+          kind: ClusterRoleBinding
+        fieldPaths: [subjects.0.namespace]
+      - select:
+          kind: ClusterRoleBinding
+        fieldPaths: [metadata.name]
+        options:
+          delimiter: "-"
+          index: 5

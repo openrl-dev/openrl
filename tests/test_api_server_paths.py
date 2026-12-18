@@ -526,6 +526,21 @@ class ExclusiveMetadataTest(ApiServerTest):
     model_id = self.post("create_model", {"base_model": "m", "user_metadata": {"openrl.exclusive": True}}).json()["request_id"]
     self.assertTrue(self.metadata(model_id)["exclusive"])
 
+  def test_plugin_fft_defaults_to_dedicated_gpus_and_rejects_explicit_time_slicing(self) -> None:
+    with patch.dict(os.environ, {"OPEN_RL_GPU_RESOURCE": "nvidia.com/gpu", "OPEN_RL_ENABLE_FFT": "true"}):
+      settings = {"openrl.fine_tuning_type": "full", "openrl.recipe": "rl", "openrl.sampler_replicas": 2}
+      response = self.post("create_model", {"base_model": "m", "user_metadata": settings})
+      self.assertEqual(response.status_code, 200, response.text)
+      meta = self.metadata(response.json()["request_id"])
+      self.assertTrue(meta["exclusive"])
+      self.assertFalse(meta["full_config"]["cpu_offload"])
+      self.assertEqual(meta["sampler_replicas"], 2)
+      rejected = self.post("create_model", {"base_model": "m", "user_metadata": {**settings, "openrl.exclusive": False}})
+      self.assertEqual(rejected.status_code, 400)
+      self.assertIn("openrl.exclusive=true", rejected.json()["error"])
+      lora = self.post("create_model", {"base_model": "m"})
+      self.assertFalse(self.metadata(lora.json()["request_id"])["exclusive"])
+
   def test_models_share_by_default(self) -> None:
     meta = self.metadata(self.post("create_model", {"base_model": "m"}).json()["request_id"])
     self.assertFalse(meta["exclusive"])

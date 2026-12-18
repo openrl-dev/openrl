@@ -676,6 +676,12 @@ async def _extract_and_persist_model_metadata(
   fine_tuning_type = settings.fine_tuning_type or checkpoint_kind or "lora"
   if fine_tuning_type == "full" and not is_fft_enabled():
     raise ValueError("Full Fine-Tuning (FFT) is disabled on this Open-RL API server instance")
+  # Device plugins allocate whole GPUs. Decide before building metadata so
+  # offload, sampler replicas, and gang membership all see the same policy.
+  if fine_tuning_type == "full" and os.getenv("OPEN_RL_GPU_RESOURCE", "").strip():
+    if "exclusive" in settings.model_fields_set and not settings.exclusive:
+      raise ValueError("GPU time slicing needs DRA. This device-plugin server requires openrl.exclusive=true for full fine-tuning")
+    settings.exclusive = True
   if settings.master_dtype is not None:
     check_master_dtype(fine_tuning_type, settings.master_dtype)
   fft_settings = {"weight_sync": settings.weight_sync, "fft_seed": settings.fft_seed, "fft_cpu_offload": settings.fft_cpu_offload}

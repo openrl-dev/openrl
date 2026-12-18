@@ -1,18 +1,22 @@
 # 019: Gang scheduling with Kueue
 
-Today `open-rl-scheduler` places one pod at a time, so multi-pod jobs like a dedicated RL trainer and its samplers can partially start and deadlock under GPU contention. Rather than building custom gang scheduling or new CRDs, exclusive workloads emit plain pods backed by DRA `ResourceClaimTemplate`s and delegate queueing, gang admission, and preemption to Kueue today (and native Kubernetes `PodGroup` via KEP-4671 when available).
+A dedicated RL trainer and its samplers can partially start and deadlock under GPU contention. OpenRL delegates group admission, quota and preemption to Kueue's plain Pod integration.
 
-## Design overview
+## GPU device plugins
 
-Exclusive and multi-GPU workloads move off `ClaimLedger` onto Kubernetes `ResourceClaimTemplate`s so Kueue can account DRA GPUs natively and Kubernetes garbage-collects claims with their pods. Shared 1-GPU FFT stays on `ClaimLedger` untouched.
+The [Kueue overlay](../../k8s/deploy/kueue/README.md) configures one LocalQueue per OpenRL installation. With `OPEN_RL_GPU_RESOURCE` set, the scheduler places equal integer requests and limits on the worker container and delegates node selection to Kueue's `ResourceFlavor`, requiring no extra OpenRL node labels. If the cluster publishes per-GPU memory labels (for example via NVIDIA GPU Feature Discovery), setting `OPEN_RL_GPU_MEMORY_LABEL` enforces the estimator's memory floor through required node affinity. GPU requests enter Kueue even at zero nodes. This path uses no DRA objects or ledger seats. Set `OPEN_RL_KUEUE_QUEUE` on both the API server and scheduler to enforce queue routing.
+
+## Default DRA backend
+
+Exclusive and multi-GPU workloads use Kubernetes `ResourceClaimTemplate`s so Kueue can account DRA GPUs natively and Kubernetes garbage-collects claims with their pods. Shared 1-GPU FFT stays on `ClaimLedger` untouched.
 
 `WorkloadSpec` gains optional, immutable `queueName`, `podGroup`, `podGroupSize`, and `priorityClassName` fields. The controller translates these into Kueue pod labels and annotations, reports `SchedulingGated` while admission gates are held, and pauses `PlacementTimeout` while waiting in queue.
 
-GPU nodes split strictly on `openrl.io/kueue=true` in both fleet planning and pod `NodeAffinity`. Queued workloads only run on `openrl.io/kueue=true` nodes; non-queued workloads (including shared 1-GPU FFT) only run on unlabeled nodes. Both fail closed as `Pending` if their pool has no matching nodes, preventing GPU quota split-brain.
+DRA GPU nodes split strictly on `openrl.io/kueue=true` in both fleet planning and pod `NodeAffinity`. Queued workloads only run on `openrl.io/kueue=true` nodes; non-queued workloads (including shared 1-GPU FFT) only run on unlabeled nodes. Both fail closed as `Pending` if their pool has no matching nodes, preventing GPU quota split-brain.
 
 In the API server, `OPEN_RL_KUEUE_QUEUE` routes exclusive workloads through Kueue with no client changes, grouping active dedicated RL trainers and samplers into one gang while leaving SFT, shared LoRA runtimes, completed-model eval samplers, and shared 1-GPU FFT single-pod or off-queue.
 
-## Configuration and pool isolation
+## DRA configuration and pool isolation
 
 To enable Kueue, set `OPEN_RL_KUEUE_QUEUE` on the API server to your Kueue `LocalQueue` name and label Kueue-managed GPU nodes with `openrl.io/kueue=true` (in addition to `openrl.io/enabled=true`). Leaving both unset preserves today's non-Kueue behavior. For a Kueue-only cluster, label all GPU nodes `openrl.io/kueue=true`. For a mixed cluster that also runs time-sliced shared 1-GPU FFT, label the Kueue node pool `openrl.io/kueue=true` and leave the shared-FFT pool unlabeled.
 

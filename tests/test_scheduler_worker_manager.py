@@ -890,6 +890,16 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
     self.assertNotIn("queueName", fft["spec"])
     self.assertNotIn("podGroup", fft["spec"])
 
+  def test_standalone_base_model_eval_is_queued_and_exclusive_in_plugin_fft_mode(self) -> None:
+    s = InMemoryStateStore()
+    env = {"OPEN_RL_ENABLE_FFT": "true", "OPEN_RL_GPU_RESOURCE": "nvidia.com/gpu", "OPEN_RL_KUEUE_QUEUE": "openrl-lq"}
+    with patch.dict(os.environ, env), patch("server.worker_manager.get_state_store", return_value=s):
+      self.manager.ensure("Qwen/Qwen3-4B", "sampler")
+    (sampler,) = self.api.created
+    self.assertTrue(sampler["spec"]["exclusive"])
+    self.assertEqual(sampler["spec"]["queueName"], "openrl-lq")
+    self.assertNotIn("podGroup", sampler["spec"])
+
   def test_completed_rl_model_sampler_omits_pod_group(self) -> None:
     meta = {
       "base_model": "Qwen/Qwen2.5-0.5B",

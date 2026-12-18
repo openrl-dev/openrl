@@ -159,10 +159,10 @@ spec:
               queueName:
                 description: |-
                   QueueName routes this exclusive workload's pod through a cluster queue
-                  (e.g. a Kueue LocalQueue via kueue.x-k8s.io/queue-name) onto nodes
-                  explicitly labeled openrl.io/kueue=true. Exclusive workloads use DRA
-                  ResourceClaimTemplates, which Kueue DRA accounts natively. Leave unset
-                  for non-queued workloads (including shared FFT), which exclude
+                  (e.g. a Kueue LocalQueue via kueue.x-k8s.io/queue-name). DRA workloads
+                  land on nodes labeled openrl.io/kueue=true; device-plugin workloads
+                  delegate node selection to Kueue's ResourceFlavor. Leave unset for
+                  non-queued workloads (including shared FFT), which exclude
                   openrl.io/kueue=true nodes.
                 type: string
               role:
@@ -8830,9 +8830,8 @@ spec:
                   divided by DeviceCount and rounded up.
                 type: string
               nodeName:
-                description: |-
-                  NodeName is set only once the claim's allocation is observed. Until then
-                  the node is genuinely unknown.
+                description: NodeName comes from the pod binding or an observed DRA
+                  allocation.
                 type: string
               observedGeneration:
                 description: ObservedGeneration is the spec generation this status

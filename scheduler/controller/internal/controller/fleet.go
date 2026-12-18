@@ -60,8 +60,10 @@ func (r *WorkloadReconciler) readFleet(ctx context.Context) (*placement.Fleet, e
 	}
 
 	var slices resourcev1.ResourceSliceList
-	if err := r.List(ctx, &slices); err != nil {
-		return nil, fmt.Errorf("list resourceslices: %w", err)
+	if r.GPUResource == "" {
+		if err := r.List(ctx, &slices); err != nil {
+			return nil, fmt.Errorf("list resourceslices: %w", err)
+		}
 	}
 
 	fleet := placement.NewFleet()
@@ -81,6 +83,9 @@ func (r *WorkloadReconciler) readFleet(ctx context.Context) (*placement.Fleet, e
 		}
 	}
 
+	if r.GPUResource != "" {
+		return fleet, nil
+	}
 	var claims resourcev1.ResourceClaimList
 	if err := r.fleetReader().List(ctx, &claims, client.InNamespace(r.Namespace), client.MatchingLabels{LabelManaged: "true"}); err != nil {
 		return nil, fmt.Errorf("list resourceclaims: %w", err)

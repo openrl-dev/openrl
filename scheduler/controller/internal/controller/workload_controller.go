@@ -47,6 +47,12 @@ type WorkloadReconciler struct {
 	// domain its capacities live under. Distinct from DeviceClass in principle,
 	// identical for NVIDIA's driver.
 	DeviceDriver string
+	// GPUResource switches dedicated GPUs from DRA to a device plugin.
+	// GPUMemoryLabel optionally enforces each node's minimum memory per GPU in MiB.
+	GPUResource    corev1.ResourceName
+	GPUMemoryLabel string
+	// RequiredQueue pins this namespace to a LocalQueue when configured.
+	RequiredQueue string
 	// TPUMemory is the memory per TPU chip by the node's accelerator label.
 	// TPU workloads use no DRA: their pods request a node's chips from GKE's
 	// TPU device plugin.
@@ -98,6 +104,10 @@ func (r *WorkloadReconciler) fleetReader() client.Reader {
 
 // Reconcile places one worker, deciding against a fresh read of the fleet.
 func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	// The pod informer also sees pods in other namespaces in DRA mode.
+	if req.Namespace != r.Namespace {
+		return ctrl.Result{}, nil
+	}
 	// Read through the consistent reader: deciding against a stale copy of
 	// your own status is how seats get handed out twice.
 	var worker openrlv1alpha1.Workload
@@ -119,12 +129,27 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 
+	if r.RequiredQueue != "" && worker.Spec.QueueName != r.RequiredQueue {
+		return ctrl.Result{}, r.fail(ctx, &worker, "InvalidSpec", fmt.Sprintf("spec.queueName must be %q for this namespace", r.RequiredQueue))
+	}
+	request := requestFrom(&worker)
+	if outcome, err := r.validateWorkerSpec(ctx, &worker, request); err != nil || outcome.done {
+		return outcome.result, err
+	}
+	if r.GPUResource != "" && acceleratorType(&worker) == openrlv1alpha1.AcceleratorTypeGPU {
+		if request.Shareable {
+			return ctrl.Result{}, r.fail(ctx, &worker, "InvalidSpec", "GPU time slicing requires DRA; set openrl.exclusive=true for device-plugin workers")
+		}
+		// Submit even when the pool is scaled to zero. Kueue accounts the
+		// explicit request and selects the hardware pool via ResourceFlavor.
+		return r.placeExclusive(ctx, &worker, request, placement.NewFleet())
+	}
+
 	fleet, err := r.readFleet(ctx)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("cannot read the fleet, placing nothing this pass: %w", err)
 	}
 
-	request := requestFrom(&worker)
 	eligibleFleet := fleetForWorkload(fleet, worker.Spec.QueueName != "", request.Type)
 	if request.Type == string(openrlv1alpha1.AcceleratorTypeTPU) {
 		return r.placeTPU(ctx, &worker, request, eligibleFleet)
@@ -267,37 +292,49 @@ func (r *WorkloadReconciler) placeExclusive(ctx context.Context, worker *openrlv
 
 	templateName := claimNameFor(worker)
 	if pod == nil {
-		var existing resourcev1.ResourceClaimTemplate
-		err := r.fleetReader().Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: templateName}, &existing)
-		if err != nil && !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, fmt.Errorf("read claim template %s: %w", templateName, err)
-		}
-		if err == nil && existing.DeletionTimestamp != nil {
-			reason := fmt.Sprintf("WaitingForPredecessorClaim: claim template %s is still terminating", templateName)
-			return ctrl.Result{RequeueAfter: r.RetryInterval}, r.patchStatus(ctx, worker, func(status *openrlv1alpha1.WorkloadStatus) {
-				status.Phase, status.Reason = openrlv1alpha1.PhasePending, reason
-				setCondition(status, metav1.ConditionFalse, "WaitingForPredecessorClaim", reason)
-			})
-		}
-		if apierrors.IsNotFound(err) {
-			tiers := placement.Tiers(request, placement.Catalog(fleet, request))
-			if len(tiers) == 0 {
-				reason := placement.Explain(request, fleet, "")
-				if r.expired(worker) {
-					return ctrl.Result{}, r.fail(ctx, worker, "Unsatisfiable", reason)
-				}
-				return ctrl.Result{RequeueAfter: r.RetryInterval}, r.markPending(ctx, worker, reason)
+		if r.GPUResource != "" {
+			// Queued device-plugin pods delegate node selection and autoscaling to
+			// Kueue's ResourceFlavor, so they omit openrl.io/* node affinity.
+			pod, err = r.renderBasePod(worker, podName, nil, worker.Spec.QueueName == "")
+			if err == nil {
+				r.attachPluginGPU(pod, worker, request)
 			}
-			tmpl, err := r.buildClaimTemplate(worker, templateName, tiers)
-			if err != nil {
+			if err := r.submitPod(ctx, worker, podName, pod, err); err != nil {
 				return ctrl.Result{}, err
 			}
-			if err := r.Create(ctx, tmpl); err != nil && !apierrors.IsAlreadyExists(err) {
-				return ctrl.Result{}, fmt.Errorf("create claim template %s: %w", templateName, err)
+		} else {
+			var existing resourcev1.ResourceClaimTemplate
+			err := r.fleetReader().Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: templateName}, &existing)
+			if err != nil && !apierrors.IsNotFound(err) {
+				return ctrl.Result{}, fmt.Errorf("read claim template %s: %w", templateName, err)
 			}
-		}
-		if err := r.createPod(ctx, worker, podName, templateName, true, placement.PreferTightFit(fleet, request)); err != nil {
-			return ctrl.Result{}, err
+			if err == nil && existing.DeletionTimestamp != nil {
+				reason := fmt.Sprintf("WaitingForPredecessorClaim: claim template %s is still terminating", templateName)
+				return ctrl.Result{RequeueAfter: r.RetryInterval}, r.patchStatus(ctx, worker, func(status *openrlv1alpha1.WorkloadStatus) {
+					status.Phase, status.Reason = openrlv1alpha1.PhasePending, reason
+					setCondition(status, metav1.ConditionFalse, "WaitingForPredecessorClaim", reason)
+				})
+			}
+			if apierrors.IsNotFound(err) {
+				tiers := placement.Tiers(request, placement.Catalog(fleet, request))
+				if len(tiers) == 0 {
+					reason := placement.Explain(request, fleet, "")
+					if r.expired(worker) {
+						return ctrl.Result{}, r.fail(ctx, worker, "Unsatisfiable", reason)
+					}
+					return ctrl.Result{RequeueAfter: r.RetryInterval}, r.markPending(ctx, worker, reason)
+				}
+				tmpl, err := r.buildClaimTemplate(worker, templateName, tiers)
+				if err != nil {
+					return ctrl.Result{}, err
+				}
+				if err := r.Create(ctx, tmpl); err != nil && !apierrors.IsAlreadyExists(err) {
+					return ctrl.Result{}, fmt.Errorf("create claim template %s: %w", templateName, err)
+				}
+			}
+			if err := r.createPod(ctx, worker, podName, templateName, true, placement.PreferTightFit(fleet, request)); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 		return ctrl.Result{}, r.patchStatus(ctx, worker, func(status *openrlv1alpha1.WorkloadStatus) {
 			status.Phase = openrlv1alpha1.PhasePlacing
@@ -316,7 +353,10 @@ func (r *WorkloadReconciler) placeExclusive(ctx context.Context, worker *openrlv
 
 	claimName := generatedClaimName(pod)
 	if detail := unschedulableMessage(pod); detail != "" {
-		reason := placement.Explain(request, fleet, detail)
+		reason := detail
+		if r.GPUResource == "" || acceleratorType(worker) != openrlv1alpha1.AcceleratorTypeGPU {
+			reason = placement.Explain(request, fleet, detail)
+		}
 		wasGated := isSchedulingGated(worker)
 		if !wasGated && r.expired(worker) {
 			return ctrl.Result{}, r.fail(ctx, worker, "Unschedulable", reason)
@@ -729,7 +769,9 @@ func (r *WorkloadReconciler) teardown(ctx context.Context, worker *openrlv1alpha
 		// Still terminating: the seat stays booked until it is gone.
 		return ctrl.Result{RequeueAfter: r.RetryInterval}, nil
 	}
-	if !requestFrom(worker).Shareable {
+	if r.GPUResource != "" || acceleratorType(worker) == openrlv1alpha1.AcceleratorTypeTPU {
+		// Device-plugin GPUs and TPUs own no ResourceClaimTemplate or ClaimLedger seats.
+	} else if !requestFrom(worker).Shareable {
 		tmpl := &resourcev1.ResourceClaimTemplate{
 			ObjectMeta: metav1.ObjectMeta{Name: claimNameFor(worker), Namespace: r.Namespace},
 		}
@@ -976,10 +1018,11 @@ func (r *WorkloadReconciler) reportPod(ctx context.Context, worker *openrlv1alph
 		if len(uuids) > 0 {
 			status.GPUUUIDs = uuids
 		}
-		// The footprint is DRA's answer, recordable only once the
-		// allocation is observed: which tier held, and what each device
-		// carries under it.
-		if claim, ok := fleet.Claims[claimName]; ok && claim.DeviceCount > 0 {
+		// Plugin requests have a fixed shape. DRA reports the allocated tier.
+		if node != "" && r.GPUResource != "" && acceleratorType(worker) == openrlv1alpha1.AcceleratorTypeGPU {
+			status.DeviceCount = max(1, worker.Spec.Accelerator.Devices)
+			status.MemoryPerDevice = worker.Spec.Accelerator.Memory.String()
+		} else if claim, ok := fleet.Claims[claimName]; ok && claim.DeviceCount > 0 {
 			status.DeviceCount = int32(claim.DeviceCount)
 			status.MemoryPerDevice = gibQuantity(requestFrom(worker).PerDeviceBytes(claim.DeviceCount))
 		}
@@ -1186,13 +1229,15 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		},
 	)
 
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&openrlv1alpha1.Workload{}).
-		Owns(&corev1.Pod{}).
-		Owns(&resourcev1.ResourceClaimTemplate{}).
-		Watches(&resourcev1.ResourceClaim{}, wakeAll, builder.WithPredicates(managedClaims())).
-		Watches(&openrlv1alpha1.ClaimLedger{}, wakeAll, builder.WithPredicates(managedClaims(), seatFreed())).
-		Watches(&corev1.Node{}, wakeAll, builder.WithPredicates(nodeCapacityChanged)).
+		Owns(&corev1.Pod{})
+	if r.GPUResource == "" {
+		b = b.Owns(&resourcev1.ResourceClaimTemplate{}).
+			Watches(&resourcev1.ResourceClaim{}, wakeAll, builder.WithPredicates(managedClaims())).
+			Watches(&openrlv1alpha1.ClaimLedger{}, wakeAll, builder.WithPredicates(managedClaims(), seatFreed()))
+	}
+	return b.Watches(&corev1.Node{}, wakeAll, builder.WithPredicates(nodeCapacityChanged)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: max(1, r.MaxConcurrentReconciles)}).
 		Complete(r)
 }

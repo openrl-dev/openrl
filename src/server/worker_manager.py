@@ -47,8 +47,14 @@ def default_metadata(model_id: str) -> TrainingModelMetadata:
   """A model with no metadata is a sampling session opened on a bare base-model
   name. It is FFT when this deployment enables FFT and LoRA otherwise, because
   an FFT sampler in a LoRA deployment would serve base weights and ignore every
-  adapter."""
-  return TrainingModelMetadata(base_model=model_id, fine_tuning_type="full" if os.getenv("OPEN_RL_ENABLE_FFT", "").lower() == "true" else "lora")
+  adapter. In device-plugin mode whole GPUs cannot time-slice, so FFT defaults
+  to exclusive."""
+  fft = os.getenv("OPEN_RL_ENABLE_FFT", "").lower() == "true"
+  return TrainingModelMetadata(
+    base_model=model_id,
+    fine_tuning_type="full" if fft else "lora",
+    exclusive=fft and bool(os.getenv("OPEN_RL_GPU_RESOURCE", "").strip()),
+  )
 
 
 def runtime_of(model_id: str) -> tuple[TrainingModelMetadata, str, bool]:
