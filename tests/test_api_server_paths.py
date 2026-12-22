@@ -27,6 +27,9 @@ class ApiServerTest(unittest.TestCase):
   def post(self, path: str, body: dict, **kwargs):
     return self.client.post(f"/api/v1/{path}", json=body, **kwargs)
 
+  def get(self, path: str, **kwargs):
+    return self.client.get(f"/api/v1/{path}", **kwargs)
+
   def post_bytes(self, path: str, body: bytes, media_type: str):
     return self.client.post(f"/api/v1/{path}", content=body, headers={"Content-Type": media_type})
 
@@ -1053,6 +1056,55 @@ class PreemptionSweepTest(unittest.IsolatedAsyncioTestCase):
         await api_server.reap_owner(owner_id("m"))
         self.assertNotIn(key_b, await state.scan_values(api_server.PENDING_TRAIN_PREFIX))
         self.assertNotIn(req_b, api_server.pending_train_keys)
+
+
+class TrainingRunsTest(ApiServerTest):
+  def put_model(self, model_id: str, base_model: str, fine_tuning_type: str = "lora", rank: int = 16, created_at: float = 0.0) -> None:
+    meta = json.dumps({"base_model": base_model, "fine_tuning_type": fine_tuning_type, "lora_config": {"rank": rank}, "created_at": created_at})
+    asyncio.run(api_server.state.set_value(f"open_rl:model_meta:{model_id}", meta))
+
+  def test_get_training_run_reports_lora_fields(self) -> None:
+    self.put_model("model-a", "google/gemma-4-e2b", rank=32, created_at=100.0)
+
+    run = self.get("training_runs/model-a").json()
+
+    self.assertEqual(run["training_run_id"], "model-a")
+    self.assertEqual(run["base_model"], "google/gemma-4-e2b")
+    self.assertTrue(run["is_lora"])
+    self.assertEqual(run["lora_rank"], 32)
+
+  def test_get_training_run_full_fine_tune_has_no_rank(self) -> None:
+    self.put_model("model-b", "Qwen/Qwen3-8B", fine_tuning_type="full")
+
+    run = self.get("training_runs/model-b").json()
+
+    self.assertFalse(run["is_lora"])
+    self.assertIsNone(run["lora_rank"])
+
+  def test_get_training_run_404_for_unknown_model(self) -> None:
+    resp = self.get("training_runs/model-missing")
+
+    self.assertEqual(resp.status_code, 404)
+
+  def test_list_training_runs_sorts_newest_first_and_paginates(self) -> None:
+    self.put_model("model-old", "base-a", created_at=1.0)
+    self.put_model("model-new", "base-b", created_at=2.0)
+
+    resp = self.get("training_runs", params={"limit": 1, "offset": 0}).json()
+
+    self.assertEqual([r["training_run_id"] for r in resp["training_runs"]], ["model-new"])
+    self.assertEqual(resp["cursor"], {"offset": 0, "limit": 1, "total_count": 2})
+
+    second_page = self.get("training_runs", params={"limit": 1, "offset": 1}).json()
+    self.assertEqual([r["training_run_id"] for r in second_page["training_runs"]], ["model-old"])
+
+  def test_list_training_runs_rejects_out_of_range_pagination_params(self) -> None:
+    # Unvalidated negative values previously hit Python's negative-index slicing
+    # (all_runs[offset:offset+limit]) instead of failing with a clear 422.
+    self.assertEqual(self.get("training_runs", params={"limit": -1}).status_code, 422)
+    self.assertEqual(self.get("training_runs", params={"limit": 0}).status_code, 422)
+    self.assertEqual(self.get("training_runs", params={"limit": 101}).status_code, 422)
+    self.assertEqual(self.get("training_runs", params={"offset": -1}).status_code, 422)
 
 
 if __name__ == "__main__":
