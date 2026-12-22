@@ -33,7 +33,7 @@ wait out the normal duration, then ask the platform owner.
 ## Where the server-side evidence is, for the platform owner
 
 - Dashboard & inspection API: `/dashboard` and `/api/v1/inspect/*` (`inventory`, `runs`,
-  `steps`, `logs`, `activity`). For client logs in `/api/v1/inspect/logs`, configure
+  `steps`, `logs`, `activity`, `now`). For client logs in `/api/v1/inspect/logs`, configure
   `OPEN_RL_LOG_STORE` on the server, ship client logs with label `openrl_client=<id>`
   matching `openrl.client_log_id`, and query `/logs` with `run_id` and `pod=client`
   (see `docs/configuration.md`).
