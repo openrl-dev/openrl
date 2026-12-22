@@ -127,7 +127,10 @@ def install_fp8_lm_head_hook() -> None:
   logger.info("Installed optional W8A8 FP8 LogitsProcessor._apply_head hook")
 
 
-def _has_fp8_weights(model: torch.nn.Module) -> bool:
+def _has_fp8_weights(model: torch.nn.Module, model_config: object | None = None) -> bool:
+  """Whether the loaded model uses quantized/FP8 weights that require CPU-shadow reload for sparse deltas."""
+  if getattr(model_config, "quantization", None):
+    return True
   for param in model.parameters():
     if param.dtype in FP8_DTYPES:
       return True
@@ -261,7 +264,7 @@ class DeltaSnapshotWeightTransferEngine(WeightTransferEngine):
       # Patch indices are in checkpoint layout; TPU linear weights are transposed.
       if flipped:
         raise ValueError("Sparse deltas cannot patch transposed TPU weights; use weight_sync_strategy=full")
-      if _has_fp8_weights(self.model):
+      if _has_fp8_weights(self.model, getattr(self, "model_config", None)):
         self._apply_sparse_patches_via_shadow(path, metadata)
       else:
         patches = read_sparse_patches(path, metadata, self.device)
@@ -277,12 +280,24 @@ class DeltaSnapshotWeightTransferEngine(WeightTransferEngine):
       if not files or any(not file.endswith(".safetensors") or Path(file).name == "delta.safetensors" for file in files):
         raise ValueError(f"No full checkpoint safetensors found at {path}")
       clear_flipped(flipped)
-      if self._cpu_shadow is not None:
-        self._cpu_shadow = {name: tensor.detach().cpu().clone() for name, tensor in safetensors_weights_iterator(files, use_tqdm_on_load=False)}
-      # Dense checkpoints need layerwise post-processing; sparse patches must bypass it.
-      self._reload(safetensors_weights_iterator(files, use_tqdm_on_load=False))
-      check_flipped_again(flipped, str(path))
-      check_fp8_requantized(self._tpu_fp8_modules, str(path))
+      sync_strategy = (os.getenv("OPEN_RL_WEIGHT_SYNC_STRATEGY") or "").strip().lower()
+      keep_shadow = self._cpu_shadow is not None or (
+        not flipped and _has_fp8_weights(self.model, getattr(self, "model_config", None)) and sync_strategy != "full"
+      )
+      if keep_shadow:
+        # Drop the previous CPU shadow before building the new one to avoid a 2x host-RAM spike.
+        self._cpu_shadow = None
+        new_shadow = {name: tensor.detach().cpu().clone() for name, tensor in safetensors_weights_iterator(files, use_tqdm_on_load=False)}
+        # Dense checkpoints need layerwise post-processing; sparse patches must bypass it.
+        self._reload(list(new_shadow.items()))
+        check_flipped_again(flipped, str(path))
+        check_fp8_requantized(self._tpu_fp8_modules, str(path))
+        self._cpu_shadow = new_shadow
+      else:
+        # Dense checkpoints need layerwise post-processing; sparse patches must bypass it.
+        self._reload(safetensors_weights_iterator(files, use_tqdm_on_load=False))
+        check_flipped_again(flipped, str(path))
+        check_fp8_requantized(self._tpu_fp8_modules, str(path))
       logger.info("Loaded full checkpoint from %s", path)
 
 
