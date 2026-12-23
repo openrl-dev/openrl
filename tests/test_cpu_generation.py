@@ -51,6 +51,6 @@ class CpuGenerationTest(unittest.TestCase):
     self.assertEqual(self.generate(0, max_tokens=1)["stop_reason"], "stop")
 
   def test_eos_list_uses_generation_config(self):
-    result = self.generate([0, 15], config_eos_token_id=14)
+    result = self.generate([0, 15], max_tokens=1, config_eos_token_id=14)
     self.assertEqual(result["tokens"], [0])
     self.assertEqual(result["stop_reason"], "stop")
