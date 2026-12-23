@@ -55,3 +55,5 @@ the session, billing and audit APIs.
 Full fine-tuning is a setting, not a different client: `openrl.fine_tuning_type=full` on the
 session or the model. The old `x-open-rl-fine-tuning-type` header is refused with a 400
 that names the setting.
+
+The local Transformers CPU sampling path distinguishes a token-budget cutoff (`stop_reason="length"`) from EOS termination (`"stop"`), including EOS on the final allowed token. These reasons describe termination; a length cutoff does not mean the completion is semantically finished.

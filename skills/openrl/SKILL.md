@@ -97,3 +97,5 @@ following cookbook advice about API keys, model choice, checkpoints or
 | `references/connect.md` | URLs, which server you are talking to, the model view and its fields |
 | `references/lifecycle.md` | workers, their states, normal durations, release and cleanup |
 | `references/runbook.md` | OpenRL symptoms: check from the client -> fix -> what to tell the platform owner |
+
+Local CPU sampling reports `stop_reason="length"` when it exhausts the requested token budget without EOS, and `"stop"` when EOS ends generation. See `references/cookbook.md`.
