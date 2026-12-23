@@ -65,6 +65,7 @@ class ModelLogprobTransformsTest(unittest.TestCase):
         actual_gradients = {name: param.grad.clone() for name, param in model.named_parameters() if param.grad is not None}
         model.zero_grad(set_to_none=True)
         expected.sum().backward()
+        self.assertEqual(set(actual_gradients), {name for name, param in model.named_parameters() if param.grad is not None})
         for name, param in model.named_parameters():
           if name in actual_gradients:
             torch.testing.assert_close(actual_gradients[name], param.grad, rtol=2e-4, atol=1e-6)
@@ -94,6 +95,7 @@ class ModelLogprobTransformsTest(unittest.TestCase):
         actual_gradients = {name: param.grad.clone() for name, param in model.named_parameters() if param.grad is not None}
         model.zero_grad(set_to_none=True)
         (expected.nan_to_num(nan=0.0, posinf=0.0, neginf=0.0).sum() + expected_topk.nan_to_num(nan=0.0, posinf=0.0, neginf=0.0).sum()).backward()
+        self.assertEqual(set(actual_gradients), {name for name, param in model.named_parameters() if param.grad is not None})
         for name, param in model.named_parameters():
           if name in actual_gradients:
             torch.testing.assert_close(actual_gradients[name], param.grad, rtol=2e-4, atol=1e-6)
@@ -122,6 +124,7 @@ class ModelLogprobTransformsTest(unittest.TestCase):
     expected = -model(ids, attention_mask=mask).logits.float().log_softmax(-1).gather(-1, targets.unsqueeze(-1)).sum()
     self.assertAlmostEqual(result["metrics"]["loss:sum"], expected.item(), places=5)
     expected.backward()
+    self.assertEqual(set(actual_gradients), {name for name, param in model.named_parameters() if param.grad is not None})
     for name, param in model.named_parameters():
       if name in actual_gradients:
         torch.testing.assert_close(actual_gradients[name], param.grad, rtol=2e-4, atol=1e-6)

@@ -5,6 +5,8 @@ the reference for how to train: methodology, SFT, RL, DPO, distillation,
 hyperparameters, evaluation, logging, checkpoints, and SDK-level debugging.
 This skill does not repeat any of it.
 
+For Cohere and Cohere2 text models, trainer target and top-K logprobs apply the model's output-logit scale before normalization and optional temperature/top-p replay. This keeps local training and forward-only evaluation consistent with the model's native forward output. Other architecture-specific transforms are not newly guaranteed by this correction.
+
 | Skill | Use it for |
 |---|---|
 | `research` | planning and running experiments: recipes, model choice, hyperparameters, evaluation, checkpoints, reading `metrics.jsonl` and rollout logs |
@@ -55,5 +57,3 @@ the session, billing and audit APIs.
 Full fine-tuning is a setting, not a different client: `openrl.fine_tuning_type=full` on the
 session or the model. The old `x-open-rl-fine-tuning-type` header is refused with a 400
 that names the setting.
-
-For Cohere and Cohere2 text models, trainer target and top-K logprobs apply the model's output-logit scale before normalization and optional temperature/top-p replay. This keeps local training and forward-only evaluation consistent with the model's native forward output. Other architecture-specific transforms are not newly guaranteed by this correction.

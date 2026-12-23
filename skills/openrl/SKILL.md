@@ -52,6 +52,8 @@ following cookbook advice about API keys, model choice, checkpoints or
 | Keep the run alive | Keep the client process and the port-forward up. Session TTL is 120 s; workers are released about 2 minutes after the last heartbeat. |
 | Release workers now | `POST /api/v1/delete_model {"model_id": ...}` (not in the SDK) |
 
+Chunked trainer logprobs preserve Cohere/Cohere2 output-logit scaling before probability normalization and optional sampling replay; see `references/cookbook.md`.
+
 ## Start here
 
 1. **Check the deployment.** `openrl-doctor`, or curl `healthz` and `get_server_capabilities`.
@@ -97,5 +99,3 @@ following cookbook advice about API keys, model choice, checkpoints or
 | `references/connect.md` | URLs, which server you are talking to, the model view and its fields |
 | `references/lifecycle.md` | workers, their states, normal durations, release and cleanup |
 | `references/runbook.md` | OpenRL symptoms: check from the client -> fix -> what to tell the platform owner |
-
-Chunked trainer logprobs preserve Cohere/Cohere2 output-logit scaling before probability normalization and optional sampling replay; see `references/cookbook.md`.
