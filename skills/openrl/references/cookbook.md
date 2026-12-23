@@ -37,6 +37,10 @@ what is true on OpenRL instead.
 | a slow step is GIL contention, a service issue, or a large batch | On OpenRL the first step of a run waits for workers to start (minutes on a cold node) and LoRA jobs on one base model share a trainer. Read the model view (`connect.md`) before profiling the client |
 | the newest SDK | The repository's examples pin `tinker==0.41.0` and `tinker-cookbook[math-rl]==0.7.1`. Servers from v0.0.4 on speak the protobuf wire that SDKs >= 0.25 use. Methods the cookbook skills mention that are newer than the pin may not exist on your server; `docs/tinker-client-compatibility.md` in the repository is the generated list |
 
+Local Transformers CPU batches return each completion through its first EOS token, inclusive,
+without the padding added while other samples finish. Token logprobs and top-K rows cover the
+same completion length. Pad-token IDs actually generated before termination are retained.
+
 ## Supported Tinker surface
 
 From `docs/tinker-client-compatibility.md`, generated against the server by

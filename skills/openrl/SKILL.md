@@ -84,6 +84,8 @@ following cookbook advice about API keys, model choice, checkpoints or
 - Call `delete_model` when a script exits normally, so the next run does not wait for the reaper.
 - Do not delete Workloads or pods under a live run; that strands the client (issue #246).
 - Settings are strings on the wire: `"true"`, `"2"`.
+- Local CPU sampling excludes post-EOS batch padding from each completion and its logprobs;
+  a pad-token ID genuinely generated before EOS remains part of the completion.
 - Before choosing a model above about 8B, do the sizing in `references/lifecycle.md`:
   a trainer that fits nowhere waits in `waiting_for_placement` with `NoCapacity`, it does
   not fail.
