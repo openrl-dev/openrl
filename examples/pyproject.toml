@@ -16,8 +16,8 @@ dependencies = [
     "nbformat>=5.10.4",
     "orjson>=3.11.8",
     "requests>=2.32.5",
-    "tinker==0.41.0",
-    "tinker-cookbook[math-rl]==0.7.1",
+    "tinker==0.43.0",
+    "tinker-cookbook[math-rl]==0.8.2",
     "datasets>=4.5.0",
     "huggingface_hub>=0.28.1",
     "opentelemetry-instrumentation-httpx>=0.61b0",
@@ -31,7 +31,7 @@ dependencies = [
 # Pinned to the last agent-substrate/env commit before #116 removed rootfs_image=
 # (ai-on-gke/sandboxenv-rl moved to agent-substrate/env).
 substrate = ["ate-env-client @ git+https://github.com/agent-substrate/env@de462e98532dcfb240f6e90328f2ad20e0c6ddb5#subdirectory=clients/python"]
-agent-sandbox = ["k8s-agent-sandbox[async,grpc]==1.0.12"]
+agent-sandbox = ["k8s-agent-sandbox[async,grpc]==1.0.14"]
 test = ["pytest>=8.0", "pytest-xdist>=3.5"]
 
 [project.scripts]
