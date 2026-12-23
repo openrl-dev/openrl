@@ -156,6 +156,7 @@ class RedisStore(RequestStore):
 
     async def retire(pipe) -> None:
       if await pipe.llen(queue_key):
+        await pipe.unwatch()
         return
       pipe.multi()
       pipe.lrem(active_list, 0, model_id)
