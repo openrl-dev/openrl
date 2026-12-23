@@ -97,3 +97,5 @@ following cookbook advice about API keys, model choice, checkpoints or
 | `references/connect.md` | URLs, which server you are talking to, the model view and its fields |
 | `references/lifecycle.md` | workers, their states, normal durations, release and cleanup |
 | `references/runbook.md` | OpenRL symptoms: check from the client -> fix -> what to tell the platform owner |
+
+Chunked trainer logprobs preserve Cohere/Cohere2 output-logit scaling before probability normalization and optional sampling replay; see `references/cookbook.md`.

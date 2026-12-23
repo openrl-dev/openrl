@@ -53,12 +53,23 @@ def validate_topk_token_ids(topk_token_ids: torch.Tensor, vocab_size: int) -> No
     raise ValueError(f"topk_token_ids contains out-of-bounds token ID (min={min_id}, max={max_id}, vocab_size={vocab_size})")
 
 
-def chunk_target_logprobs(head: torch.nn.Module, softcap: float | None, hidden: torch.Tensor, target_token_ids: torch.Tensor) -> torch.Tensor:
+def output_logit_scale(model: PreTrainedModel) -> float:
+  """Cohere applies this scale after its output head, before normalizing probabilities."""
+  if getattr(model.config.get_text_config(), "model_type", None) in ("cohere", "cohere2"):
+    return model.logit_scale
+  return 1.0
+
+
+def chunk_target_logprobs(
+  head: torch.nn.Module, softcap: float | None, hidden: torch.Tensor, target_token_ids: torch.Tensor, logit_scale: float = 1.0
+) -> torch.Tensor:
   """logit[target] - logsumexp(logits) for one chunk of positions."""
   # torch_tpu's fused eager mode defers execution and would otherwise fuse every chunk into one program with all logits live.
   if hidden.device.type == "tpu":
     torch.accelerator.synchronize()
   logits = head(hidden)
+  if logit_scale != 1.0:
+    logits = logits * logit_scale
   if softcap is not None:
     logits = torch.tanh(logits / softcap) * softcap
   # fp32 for an accurate logsumexp over a large vocab; this copy is only chunk-sized.
@@ -74,6 +85,7 @@ def chunk_target_and_topk_logprobs(
   top_p: float,
   temperature: float,
   topk_token_ids: torch.Tensor | None,
+  logit_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
   """Chunked target and optional top-K logprobs with fp32 top-p / temperature replay.
 
@@ -85,6 +97,8 @@ def chunk_target_and_topk_logprobs(
   if hidden.device.type == "tpu":
     torch.accelerator.synchronize()
   logits = head(hidden)
+  if logit_scale != 1.0:
+    logits = logits * logit_scale
   if softcap is not None:
     logits = torch.tanh(logits / softcap) * softcap
   logits = logits.float()
@@ -716,9 +730,10 @@ class BaseTrainerWorker:
     head = model.get_output_embeddings()
     # Gemma caps its logits after the output head; other models leave this unset.
     softcap = getattr(model.config.get_text_config(), "final_logit_softcapping", None)
+    logit_scale = output_logit_scale(model)
     size = self.LOGPROB_CHUNK_TOKENS
     chunks = [
-      checkpoint(chunk_target_logprobs, head, softcap, hidden[start : start + size], targets[start : start + size], use_reentrant=False)
+      checkpoint(chunk_target_logprobs, head, softcap, hidden[start : start + size], targets[start : start + size], logit_scale, use_reentrant=False)
       for start in range(0, hidden.shape[0], size)
     ]
     return torch.cat(chunks).reshape(batch_size, target_len)
@@ -751,6 +766,7 @@ class BaseTrainerWorker:
     targets = target_token_ids.reshape(-1)
     flat_topk = topk_token_ids.reshape(batch_size * target_len, -1) if topk_token_ids is not None else None
     softcap = getattr(model.config.get_text_config(), "final_logit_softcapping", None)
+    logit_scale = output_logit_scale(model)
     size = self.LOGPROB_CHUNK_TOKENS
     target_chunks: list[torch.Tensor] = []
     topk_chunks: list[torch.Tensor] = []
@@ -759,9 +775,11 @@ class BaseTrainerWorker:
       t_chunk = targets[start : start + size]
       k_chunk = flat_topk[start : start + size] if flat_topk is not None else None
       if torch.is_grad_enabled():
-        t_lp, k_lp = checkpoint(chunk_target_and_topk_logprobs, head, softcap, h_chunk, t_chunk, top_p, temperature, k_chunk, use_reentrant=False)
+        t_lp, k_lp = checkpoint(
+          chunk_target_and_topk_logprobs, head, softcap, h_chunk, t_chunk, top_p, temperature, k_chunk, logit_scale, use_reentrant=False
+        )
       else:
-        t_lp, k_lp = chunk_target_and_topk_logprobs(head, softcap, h_chunk, t_chunk, top_p, temperature, k_chunk)
+        t_lp, k_lp = chunk_target_and_topk_logprobs(head, softcap, h_chunk, t_chunk, top_p, temperature, k_chunk, logit_scale)
       target_chunks.append(t_lp)
       if flat_topk is not None:
         topk_chunks.append(k_lp)

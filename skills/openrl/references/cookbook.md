@@ -55,3 +55,5 @@ the session, billing and audit APIs.
 Full fine-tuning is a setting, not a different client: `openrl.fine_tuning_type=full` on the
 session or the model. The old `x-open-rl-fine-tuning-type` header is refused with a 400
 that names the setting.
+
+For Cohere and Cohere2 text models, trainer target and top-K logprobs apply the model's output-logit scale before normalization and optional temperature/top-p replay. This keeps local training and forward-only evaluation consistent with the model's native forward output. Other architecture-specific transforms are not newly guaranteed by this correction.
