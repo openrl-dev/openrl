@@ -52,6 +52,9 @@ following cookbook advice about API keys, model choice, checkpoints or
 | Keep the run alive | Keep the client process and the port-forward up. Session TTL is 120 s; workers are released about 2 minutes after the last heartbeat. |
 | Release workers now | `POST /api/v1/delete_model {"model_id": ...}` (not in the SDK) |
 
+GPU inspection queries return finite samples. `gpu_busy` falls back to GPU utilization when
+the preferred profiling metric has none; see `references/runbook.md`.
+
 ## Start here
 
 1. **Check the deployment.** `openrl-doctor`, or curl `healthz` and `get_server_capabilities`.
