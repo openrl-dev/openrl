@@ -74,6 +74,8 @@ following cookbook advice about API keys, model choice, checkpoints or
 
 ## Rules that save runs
 
+Chunked trainer logprobs preserve Cohere/Cohere2 output-logit scaling before probability normalization and optional sampling replay; see `references/cookbook.md`.
+
 - Read `summary` from `/api/v1/openrl/models/<id>` before deciding a run is hung. Launch
   the job, then ask the server about the model while a call blocks; the examples print
   the model id and the exact `curl` after `create_model`. Branch on a worker's `state`;
