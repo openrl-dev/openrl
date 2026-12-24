@@ -181,6 +181,11 @@ there are no worker deployments to configure by hand. Both release bundles
 variables from `k8s/deploy/base`, so the same deployment serves GPU-only,
 TPU-only, and mixed GPU+TPU clusters.
 
+Workers read `HF_TOKEN` from the `token` key of the Secret `hf-token` in their
+namespace, if it exists. Gated Hugging Face models need it; see
+[Use gated models](setup/lora-dra.md#use-gated-models). The API server does not
+pass its own `HF_TOKEN` to the workers.
+
 ### Queueing and gang scheduling (optional)
 
 Kueue is optional: leave `OPEN_RL_KUEUE_QUEUE` unset and nodes without
