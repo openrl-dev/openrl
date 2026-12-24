@@ -805,6 +805,8 @@ class BaseTrainerWorker:
         return_dict_in_generate=True,
       )
 
+    eos_token_id = model.generation_config.eos_token_id
+    eos_token_ids = set(eos_token_id if isinstance(eos_token_id, list) else [eos_token_id])
     sequences_out = []
     for seq_idx in range(num_samples):
       gen_sequences = outputs.sequences[seq_idx]
@@ -825,7 +827,9 @@ class BaseTrainerWorker:
           vals, idxs = torch.topk(logprob_dist, k=k, dim=-1)
           topk_logprobs.append([(int(tid), self.sanitize_float(float(lp))) for tid, lp in zip(idxs.cpu().tolist(), vals.cpu().tolist(), strict=True)])
 
-      seq_entry: dict[str, Any] = {"tokens": generated_tokens, "logprobs": logprobs, "stop_reason": "stop"}
+      stopped_on_eos = any(token in eos_token_ids for token in generated_tokens)
+      stop_reason = "length" if len(generated_tokens) >= max_tokens and not stopped_on_eos else "stop"
+      seq_entry: dict[str, Any] = {"tokens": generated_tokens, "logprobs": logprobs, "stop_reason": stop_reason}
       if topk_logprobs is not None:
         seq_entry["topk_logprobs"] = topk_logprobs
         seq_entry["topk_k"] = actual_topk_k
