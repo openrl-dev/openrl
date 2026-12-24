@@ -151,6 +151,21 @@ class RedisStore(RequestStore):
     if is_new == 1:
       await self.redis.rpush(active_list, model_id)
 
+  async def _retire_empty_queue(self, model_id: str, active_list: str, active_set: str) -> None:
+    queue_key = f"open_rl:queue:{model_id}"
+
+    async def retire(pipe) -> None:
+      if await pipe.llen(queue_key):
+        await pipe.unwatch()
+        return
+      pipe.multi()
+      pipe.lrem(active_list, 0, model_id)
+      pipe.srem(active_set, model_id)
+
+    # A producer changes the watched queue before checking active membership.
+    # Retry instead of removing that producer's still-active tenant.
+    await self.redis.transaction(retire, queue_key)
+
   async def get_requests(self, active_set_id: str | None = None) -> list[dict[str, Any]]:
     active_set = f"open_rl:active_tenants_set:{active_set_id}" if active_set_id else self.active_set
     active_list = f"open_rl:active_tenants:{active_set_id}" if active_set_id else self.active_list
@@ -174,8 +189,7 @@ class RedisStore(RequestStore):
       # consumer keeps the drain loop alive and never yields the head slot.
       q_len = await self.redis.llen(queue_key)
       if q_len == 0:
-        await self.redis.lrem(active_list, 0, model_id)
-        await self.redis.srem(active_set, model_id)
+        await self._retire_empty_queue(model_id, active_list, active_set)
         continue
 
       batch = []
@@ -215,8 +229,7 @@ class RedisStore(RequestStore):
 
     q_len = await self.redis.llen(queue_key)
     if q_len == 0:
-      await self.redis.lrem(self.active_list, 0, model_id)
-      await self.redis.srem(self.active_set, model_id)
+      await self._retire_empty_queue(model_id, self.active_list, self.active_set)
 
     return batch
 

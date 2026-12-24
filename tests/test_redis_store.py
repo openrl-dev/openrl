@@ -10,6 +10,7 @@ import socket
 import subprocess
 import time
 import unittest
+from unittest.mock import patch
 
 import redis as sync_redis
 import redis.asyncio as redis
@@ -142,6 +143,82 @@ class RedisFutureTest(unittest.IsolatedAsyncioTestCase):
 
     batch = await self.store.get_requests(active_set_id="base-1")
     self.assertEqual([r["request_id"] for r in batch], ["a0", "a1"])
+
+  async def enqueue_during_empty_retirement(self, scope: str | None, per_model: bool = False, after_watch: bool = False) -> None:
+    model = "tenant-a"
+    first = {"model_id": model, "request_id": "first"}
+    second = {"model_id": model, "request_id": "second"}
+    await self.store.put_request(first, active_set_id=scope)
+    if not per_model:
+      self.assertEqual(await self.store.get_requests(scope), [first])
+    observed, release = asyncio.Event(), asyncio.Event()
+    original = self.store.redis.llen
+    original_pipeline = self.store.redis.pipeline
+    paused = False
+
+    async def pause_after_empty_read(key, read):
+      nonlocal paused
+      size = await read(key)
+      if key == f"open_rl:queue:{model}" and size == 0 and not paused:
+        paused = True
+        observed.set()
+        await release.wait()
+      return size
+
+    def pipeline_with_gate(*args, **kwargs):
+      pipe = original_pipeline(*args, **kwargs)
+      read = pipe.llen
+
+      async def pause_transaction_read(key):
+        return await pause_after_empty_read(key, read)
+
+      pipe.llen = pause_transaction_read
+      return pipe
+
+    async def pause_direct_read(key):
+      return await pause_after_empty_read(key, original)
+
+    gate = (
+      patch.object(self.store.redis, "pipeline", side_effect=pipeline_with_gate)
+      if after_watch
+      else patch.object(self.store.redis, "llen", side_effect=pause_direct_read)
+    )
+    with gate:
+      waiter = asyncio.create_task(self.store.get_requests_for_model(model) if per_model else self.store.get_requests(scope))
+      try:
+        await asyncio.wait_for(observed.wait(), timeout=2)
+        await self.store.put_request(second, active_set_id=scope)
+        release.set()
+        if per_model:
+          self.assertEqual(await asyncio.wait_for(waiter, timeout=2), [first])
+          self.assertEqual(await self.store.redis.lrange(self.store.active_list, 0, -1), [model])
+          self.assertEqual(await asyncio.wait_for(self.store.get_requests(), timeout=2), [second])
+        else:
+          self.assertEqual(await asyncio.wait_for(waiter, timeout=2), [second])
+        self.assertEqual(await self.store.queued(model), 0)
+      finally:
+        release.set()
+        if not waiter.done():
+          waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+  async def test_empty_default_queue_retirement_keeps_a_concurrent_enqueue(self) -> None:
+    await self.enqueue_during_empty_retirement(None)
+
+  async def test_empty_scoped_queue_retirement_keeps_a_concurrent_enqueue(self) -> None:
+    await self.enqueue_during_empty_retirement("base-1")
+
+  async def test_per_model_retirement_keeps_a_concurrent_enqueue_active(self) -> None:
+    await self.enqueue_during_empty_retirement(None, per_model=True)
+
+  async def test_default_retirement_retries_an_enqueue_after_watch(self) -> None:
+    await self.enqueue_during_empty_retirement(None, after_watch=True)
+
+  async def test_scoped_retirement_retries_an_enqueue_after_watch(self) -> None:
+    await self.enqueue_during_empty_retirement("base-1", after_watch=True)
+
+  async def test_per_model_retirement_retries_an_enqueue_after_watch(self) -> None:
+    await self.enqueue_during_empty_retirement(None, per_model=True, after_watch=True)
 
   async def test_values_expire_and_sets_hold_members(self) -> None:
     await self.state.set_value("k", "v", ttl_seconds=60)

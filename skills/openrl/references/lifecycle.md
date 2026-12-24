@@ -45,6 +45,14 @@ So, from a laptop against a warm cluster: about 2 minutes to the first loss line
 4 more minutes to the first sample. A second run on the same base model within two minutes
 of the first finds both workers up and starts in seconds.
 
+## Requests arriving at an idle queue
+
+Redis-backed trainers keep a newly submitted request eligible even when the worker
+is simultaneously removing that tenant from its empty-queue rotation. This applies
+to the default and base-model rotations and to dedicated per-model consumers.
+Requests already queued for one tenant keep their FIFO order; shared consumers
+rotate between active tenants after each batch.
+
 ## Bigger models: when one device is not enough
 
 The server sizes every worker from the model's parameter count before it asks the

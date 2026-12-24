@@ -34,6 +34,9 @@ place that matters and what is true on OpenRL instead. Read it before
 following cookbook advice about API keys, model choice, checkpoints or
 "is Tinker down".
 
+Redis-backed training queues retain requests submitted while an idle tenant is being
+removed from the active rotation; see `references/lifecycle.md` for queue behavior.
+
 ## Quick card
 
 | | |
