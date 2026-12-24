@@ -9,7 +9,7 @@ from string import Template
 import httpx
 
 DCGM_SECONDS = 10  # how often k8s/deploy/dcgm collects; a finer step only repeats samples
-# Per name, the metric each query reads and the query, tried in order until one has series. $gpus matches the GPU UUIDs,
+# Per name, the metric each query reads and the query, tried in order until one has finite samples. $gpus matches the GPU UUIDs,
 # $step is the seconds between points.
 QUERIES = {
   # The percent of each step the graphics engine was busy, so points=1 is the window's duty cycle. GPU_UTIL, where the
@@ -38,6 +38,7 @@ async def query(name: str, gpus: list[str], low: float, high: float, points: int
     # Managed Service for Prometheus answers "result": null where plain Prometheus answers [].
     rows = (await get(f"{url}/api/v1/query_range", params))["data"].get("result") or []
     series = [{"labels": r["metric"], "points": [[float(t), float(v)] for t, v in r["values"] if math.isfinite(float(v))]} for r in rows]
+    series = [s for s in series if s["points"]]
     answer = {"metric": metric, "query": text, "step": step, "series": series}
     if series:
       return answer

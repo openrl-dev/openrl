@@ -39,6 +39,9 @@ wait out the normal duration, then ask the platform owner.
   (see `docs/configuration.md`).
 - API server: `kubectl -n openrl-system logs deploy/open-rl-api-server`. Worker release
   lines read `No live session uses <owner>; tearing its workers down`.
+- GPU metrics: `/api/v1/inspect/query?name=gpu_busy` reports the DCGM metric it read.
+  If the profiling metric has no finite samples, it tries GPU utilization instead.
+  Empty series are omitted; a real zero is retained as a valid sample.
 - Workers: pods named `orw-<workload>`, deleted on release, so a post-mortem needs the
   cluster's log store (Cloud Logging on GKE).
 - Workloads: `kubectl -n openrl-system get workloads` shows the phases and reasons the
