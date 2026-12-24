@@ -805,10 +805,16 @@ class BaseTrainerWorker:
         return_dict_in_generate=True,
       )
 
+    eos_token_id = model.generation_config.eos_token_id
+    eos_token_ids = set(eos_token_id if isinstance(eos_token_id, list) else [eos_token_id])
     sequences_out = []
     for seq_idx in range(num_samples):
       gen_sequences = outputs.sequences[seq_idx]
       generated_tokens = gen_sequences[len(prompt_tokens) :].cpu().tolist()
+      for index, token in enumerate(generated_tokens):
+        if token in eos_token_ids:
+          generated_tokens = generated_tokens[: index + 1]
+          break
 
       logprobs = []
       topk_logprobs: list[list[tuple[int, float]]] | None = [] if topk_sample_logprobs > 0 else None
