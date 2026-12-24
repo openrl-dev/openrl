@@ -82,6 +82,8 @@ following cookbook advice about API keys, model choice, checkpoints or
   the workers and the adapter state in them. Save state (`save_state`) if a run must survive
   that, and restart the forward before relaunching.
 - Call `delete_model` when a script exits normally, so the next run does not wait for the reaper.
+- Shared samplers stop local sends for requests answered elsewhere or failed locally,
+  so those requests do not keep dispatch slots; see `references/lifecycle.md`.
 - Do not delete Workloads or pods under a live run; that strands the client (issue #246).
 - Settings are strings on the wire: `"true"`, `"2"`.
 - Before choosing a model above about 8B, do the sizing in `references/lifecycle.md`:

@@ -121,6 +121,12 @@ What changes when you choose Automodel:
   `no live session and no workers; the model's workers were released`.
 - `POST /api/v1/delete_model` releases right away, or frees the adapter in a shared runtime.
 
+For sampling requests answered by another publisher or failed locally, the dispatcher
+cancels its remaining local send. This includes a deleted shared LoRA job and a
+revision that can no longer load, freeing dispatch capacity for other pending jobs.
+Normal self-completion keeps its result, and other pending sends are left alone.
+This concerns the local task and slot; it does not guarantee remote engine cancellation.
+
 ## Sharing and speed
 
 - LoRA jobs on one base model take turns in one trainer, so a step takes longer when several

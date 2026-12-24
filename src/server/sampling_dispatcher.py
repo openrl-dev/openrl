@@ -211,13 +211,11 @@ class Dispatcher:
     for r in held:
       if r["request_id"] in answered:
         self.records.pop(r["entry_id"], None)  # a send may have saved it during the await above
+        self._cancel_send(r["request_id"])
     for r in list(self.records.values()):
       if (waited := time.time() - accepted_at(r)) > SAMPLE_DEADLINE_SECONDS:
         logger.warning("Failing %s after %.0fs without a result", r["request_id"], waited)
         await self.set_result(r, failed(f"No sampler answered in {waited:.0f}s; pool {self.pool} serves {self.revision or 'base weights'}"))
-        # A send still waiting on a replica that never answers would keep its slot forever.
-        if task := self.in_flight.get(r["request_id"]):
-          task.cancel()
     records = list(self.records.values())
     # Nothing pending names the current revision, so nothing is in flight on it.
     if records and all(r["revision"] != self.revision for r in records):
@@ -235,9 +233,15 @@ class Dispatcher:
     turns = sorted(jobs.items(), key=lambda job: self.served.get(job[0], -1))
     return [r for turn in itertools.zip_longest(*(records for _, records in turns)) for r in turn if r is not None]
 
+  def _cancel_send(self, request_id: str) -> None:
+    task = self.in_flight.get(request_id)
+    if task is not None and task is not asyncio.current_task():
+      task.cancel()
+
   async def set_result(self, r: dict[str, Any], result: dict[str, Any], started_at: float | None = None) -> None:
     await self.store.set_result(r, result, started_at)
     self.records.pop(r["entry_id"], None)
+    self._cancel_send(r["request_id"])
 
   async def send(self, r: dict[str, Any]) -> None:
     """Saves the sampler's answer. None, or an error, leaves the record pending to be sent again."""
