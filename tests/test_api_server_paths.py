@@ -8,6 +8,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from server import api_server
+from server.lora_snapshots import snapshot_name
 from server.store import InMemoryStateStore, InMemoryStore
 from server.worker_manager import LocalWorkerManager
 from tests.api_client import asgi_client
@@ -255,6 +256,146 @@ class ApiServerPathTest(ApiServerTest):
     self.assertEqual(info["lora_rank"], 8)
     self.assertEqual(missing.status_code, 404)
     self.assertEqual(missing.json(), {"error": "No checkpoint at tinker://job-a/weights/never"})
+
+  def test_weights_info_reads_a_sampler_weights_checkpoint_on_disk(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      state_dir = os.path.join(tmp_dir, "sampler_full", "job-a", "sampler_weights", "sampler-1")
+      os.makedirs(state_dir)
+      with open(os.path.join(state_dir, "metadata.json"), "w") as f:
+        json.dump({"base_model": "google/gemma-4-e2b", "model_id": "job-a", "kind": "sampler"}, f)
+      info = self.post("weights_info", {"tinker_path": "tinker://job-a/sampler_weights/sampler-1"})
+      missing = self.post("weights_info", {"tinker_path": "tinker://job-a/sampler_weights/never"})
+    self.assertEqual(info.status_code, 200, info.text)
+    self.assertEqual(info.json()["base_model"], "google/gemma-4-e2b")
+    self.assertFalse(info.json()["is_lora"])
+    self.assertIsNone(info.json()["lora_rank"])
+    self.assertEqual(missing.status_code, 404)
+    self.assertEqual(missing.json(), {"error": "No checkpoint at tinker://job-a/sampler_weights/never"})
+
+  def test_weights_info_reads_a_frozen_lora_sampler_checkpoint(self) -> None:
+    ref = "tinker://job-a/sampler_weights/sampler-1"
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      snapshot_dir = os.path.join(tmp_dir, "sampler_lora", snapshot_name(ref))
+      os.makedirs(snapshot_dir)
+      with open(os.path.join(snapshot_dir, "adapter_config.json"), "w") as f:
+        json.dump({"base_model_name_or_path": "google/gemma-4-e2b", "r": 8}, f)
+      info = self.post("weights_info", {"tinker_path": ref})
+    self.assertEqual(info.status_code, 200, info.text)
+    self.assertEqual(
+      info.json(),
+      {"base_model": "google/gemma-4-e2b", "is_lora": True, "lora_rank": 8, "type": "weights_info"},
+    )
+
+  def test_weights_info_rejects_traversal_in_tinker_paths(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      sampler_victim = os.path.join(tmp_dir, "sampler_full", "job-b", "sampler_weights", "sampler-1")
+      weights_victim = os.path.join(tmp_dir, "checkpoints", "job-b", "weights", "step-5")
+      for victim in (sampler_victim, weights_victim):
+        os.makedirs(victim)
+        with open(os.path.join(victim, "metadata.json"), "w") as f:
+          json.dump({"base_model": "victim-base", "model_id": "job-b"}, f)
+      os.makedirs(os.path.join(tmp_dir, "sampler_full", "job-a", "sampler_weights"))
+      os.makedirs(os.path.join(tmp_dir, "checkpoints", "job-a", "weights"))
+      refs = (
+        "tinker://job-a/sampler_weights/../../job-b/sampler_weights/sampler-1",
+        "tinker://job-a/sampler_weights/" + sampler_victim.replace(os.sep, "/"),
+        "tinker://job-a/weights/../job-b/weights/step-5",
+        "tinker://job-a/../job-b/weights/step-5",
+      )
+      for ref in refs:
+        with self.subTest(ref=ref):
+          self.assertIsNone(api_server.tinker_sampler_weights_dir(ref))
+          self.assertIsNone(api_server.tinker_checkpoint_dir(ref))
+          response = self.post("weights_info", {"tinker_path": ref})
+          self.assertEqual(response.status_code, 404)
+          self.assertEqual(response.json(), {"error": f"No checkpoint at {ref}"})
+
+  def test_weights_info_dispatches_by_the_component_after_the_model_id(self) -> None:
+    ref = "tinker://job-a/sampler_weights/weights/final"
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      state_dir = os.path.join(tmp_dir, "sampler_full", "job-a", "sampler_weights", "weights", "final")
+      os.makedirs(state_dir)
+      with open(os.path.join(state_dir, "metadata.json"), "w") as f:
+        json.dump({"base_model": "google/gemma-4-e2b", "model_id": "job-a", "kind": "sampler"}, f)
+      self.assertIsNone(api_server.tinker_checkpoint_dir(ref))
+      self.assertEqual(api_server.tinker_sampler_weights_dir(ref), state_dir)
+      info = self.post("weights_info", {"tinker_path": ref})
+    self.assertEqual(info.status_code, 200, info.text)
+    self.assertEqual(info.json()["base_model"], "google/gemma-4-e2b")
+
+  def test_weights_info_reads_a_single_process_lora_adapter_only_for_its_alias(self) -> None:
+    ref = "tinker://job-a/sampler_weights/final"
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      peft_dir = os.path.join(tmp_dir, "peft", "job-a")
+      os.makedirs(peft_dir)
+      with open(os.path.join(peft_dir, "adapter_config.json"), "w") as f:
+        json.dump({"base_model_name_or_path": "google/gemma-4-e2b", "r": 8}, f)
+      metadata_path = os.path.join(peft_dir, "metadata.json")
+      with open(metadata_path, "w") as f:
+        json.dump({"model_id": "job-a", "alias": "final"}, f)
+      info = self.post("weights_info", {"tinker_path": ref})
+      wrong = self.post("weights_info", {"tinker_path": "tinker://job-a/sampler_weights/other"})
+      with open(metadata_path, "w") as f:
+        json.dump({"model_id": "job-a", "alias": "second"}, f)
+      overwritten = self.post("weights_info", {"tinker_path": ref})
+      latest = self.post("weights_info", {"tinker_path": "tinker://job-a/sampler_weights/second"})
+    self.assertEqual(info.status_code, 200, info.text)
+    self.assertEqual(
+      info.json(),
+      {"base_model": "google/gemma-4-e2b", "is_lora": True, "lora_rank": 8, "type": "weights_info"},
+    )
+    self.assertEqual(wrong.status_code, 404)
+    self.assertEqual(overwritten.status_code, 404)
+    self.assertEqual(latest.status_code, 200, latest.text)
+
+  def test_weights_info_revalidates_stale_metadata_and_adapter_misses(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      state_dir = os.path.join(tmp_dir, "sampler_full", "job-a", "sampler_weights", "sampler-1")
+      os.makedirs(state_dir)
+      metadata_path = os.path.join(state_dir, "metadata.json")
+      with open(metadata_path, "w") as f:
+        json.dump({"base_model": "google/gemma-4-e2b", "model_id": "job-a"}, f)
+      frozen_ref = "tinker://job-a/sampler_weights/sampler-2"
+      frozen_dir = os.path.join(tmp_dir, "sampler_lora", snapshot_name(frozen_ref))
+      os.makedirs(frozen_dir)
+      frozen_config = os.path.join(frozen_dir, "adapter_config.json")
+      with open(frozen_config, "w") as f:
+        json.dump({"base_model_name_or_path": "google/gemma-4-e2b", "r": 8}, f)
+
+      real_exists = os.path.exists
+
+      def stale_exists(path):
+        if os.path.abspath(os.fspath(path)) in (os.path.abspath(metadata_path), os.path.abspath(frozen_config)):
+          return False
+        return real_exists(path)
+
+      with patch.object(api_server.os.path, "exists", side_effect=stale_exists):
+        full_info = self.post("weights_info", {"tinker_path": "tinker://job-a/sampler_weights/sampler-1"})
+        lora_info = self.post("weights_info", {"tinker_path": frozen_ref})
+    self.assertEqual(full_info.status_code, 200, full_info.text)
+    self.assertEqual(full_info.json()["base_model"], "google/gemma-4-e2b")
+    self.assertEqual(lora_info.status_code, 200, lora_info.text)
+    self.assertEqual(lora_info.json()["lora_rank"], 8)
+
+  def test_weights_info_returns_404_when_metadata_vanishes_before_open(self) -> None:
+    ref = "tinker://job-a/sampler_weights/sampler-1"
+    with tempfile.TemporaryDirectory() as tmp_dir, patch.object(api_server, "TMP_DIR", tmp_dir):
+      state_dir = os.path.join(tmp_dir, "sampler_full", "job-a", "sampler_weights", "sampler-1")
+      os.makedirs(state_dir)
+      metadata_path = os.path.join(state_dir, "metadata.json")
+      with open(metadata_path, "w") as f:
+        json.dump({"base_model": "google/gemma-4-e2b", "model_id": "job-a"}, f)
+      real_open = open
+
+      def disappearing_open(file, *args, **kwargs):
+        if os.path.abspath(os.fspath(file)) == os.path.abspath(metadata_path):
+          raise FileNotFoundError(file)
+        return real_open(file, *args, **kwargs)
+
+      with patch("builtins.open", side_effect=disappearing_open):
+        response = self.post("weights_info", {"tinker_path": ref})
+    self.assertEqual(response.status_code, 404)
+    self.assertEqual(response.json(), {"error": f"No checkpoint at {ref}"})
 
   def test_checkpoint_state_paths_accept_explicit_output_directories(self) -> None:
     self.assertEqual(api_server.checkpoint_state_path("job-a", "/mnt/checkpoints/final"), "/mnt/checkpoints/final")

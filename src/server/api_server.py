@@ -604,14 +604,46 @@ def resolve_sampler_weights_path(model_id: str) -> str:
   return weights_path
 
 
-def tinker_checkpoint_dir(path: str) -> str | None:
-  """Disk directory for tinker://<model>/weights/<name>, else None."""
+def _tinker_checkpoint_parts(path: str, kind: str) -> tuple[str, str] | None:
+  """The owner and relative name of tinker://<owner>/<kind>/<name>, else None."""
   if not path.startswith("tinker://"):
     return None
-  owner, sep, rest = path[len("tinker://") :].partition("/weights/")
-  if not (owner and sep):
+  parts = path[len("tinker://") :].split("/")
+  if len(parts) < 3 or parts[1] != kind:
     return None
-  return os.path.join(TMP_DIR, "checkpoints", owner, "weights", rest)
+  owner, name_parts = parts[0], parts[2:]
+  if any(part in ("", ".", "..") for part in (owner, *name_parts)):
+    return None
+  return owner, "/".join(name_parts)
+
+
+def _contained_checkpoint_path(root: str, name: str) -> str | None:
+  root_path = os.path.abspath(root)
+  candidate = os.path.abspath(os.path.join(root_path, *name.split("/")))
+  try:
+    if os.path.commonpath([root_path, candidate]) != root_path:
+      return None
+  except ValueError:
+    return None
+  return os.path.join(root, name)
+
+
+def tinker_checkpoint_dir(path: str) -> str | None:
+  """Disk directory for tinker://<model>/weights/<name>, else None."""
+  parts = _tinker_checkpoint_parts(path, "weights")
+  if parts is None:
+    return None
+  owner, name = parts
+  return _contained_checkpoint_path(os.path.join(TMP_DIR, "checkpoints", owner, "weights"), name)
+
+
+def tinker_sampler_weights_dir(path: str) -> str | None:
+  """Disk directory for tinker://<model>/sampler_weights/<name>, else None."""
+  parts = _tinker_checkpoint_parts(path, "sampler_weights")
+  if parts is None:
+    return None
+  owner, name = parts
+  return _contained_checkpoint_path(os.path.join(TMP_DIR, "sampler_full", owner, "sampler_weights"), name)
 
 
 def checkpoint_state_path(model_id: str, name: str) -> str:
@@ -1627,28 +1659,82 @@ async def weights_info(req: WeightsInfoRequest):
 
 def checkpoint_info(path: str) -> dict[str, Any]:
   state_dir = tinker_checkpoint_dir(path) or (path if os.path.isabs(path) else None)
+  sampler_weights_dir = tinker_sampler_weights_dir(path) if state_dir is None else None
+  if state_dir is None:
+    state_dir = sampler_weights_dir
   metadata_path = os.path.join(state_dir, "metadata.json") if state_dir else None
-  if not metadata_path or not os.path.exists(metadata_path):
-    raise HTTPException(status_code=404, detail=f"No checkpoint at {path}")
-  with open(metadata_path) as f:
-    saved = json.load(f)
-  if not isinstance(saved, dict) or not isinstance(saved.get("base_model"), str) or not saved["base_model"]:
-    raise ValueError("Checkpoint metadata must specify base_model")
-  saved_model_id = saved.get("model_id", "")
-  if not isinstance(saved_model_id, str):
-    raise ValueError("Checkpoint model_id must be a string")
-  adapter_config_path = os.path.join(state_dir, saved_model_id, "adapter_config.json")
-  if not os.path.exists(adapter_config_path):
-    adapter_config_path = os.path.join(state_dir, "adapter_config.json")
-  is_lora = os.path.exists(adapter_config_path)
-  rank = None
-  if is_lora:
-    with open(adapter_config_path) as f:
-      adapter_config = json.load(f)
-    if not isinstance(adapter_config, dict):
-      raise ValueError("Checkpoint adapter config must be an object")
-    rank = adapter_config.get("r")
-  return {"base_model": saved["base_model"], "is_lora": is_lora, "lora_rank": rank, "type": "weights_info"}
+  if metadata_path and visible(Path(metadata_path)):
+    try:
+      with open(metadata_path) as f:
+        saved = json.load(f)
+      if not isinstance(saved, dict) or not isinstance(saved.get("base_model"), str) or not saved["base_model"]:
+        raise ValueError("Checkpoint metadata must specify base_model")
+      saved_model_id = saved.get("model_id", "")
+      if not isinstance(saved_model_id, str):
+        raise ValueError("Checkpoint model_id must be a string")
+      adapter_config_path = os.path.join(state_dir, saved_model_id, "adapter_config.json")
+      if not os.path.exists(adapter_config_path):
+        adapter_config_path = os.path.join(state_dir, "adapter_config.json")
+      is_lora = os.path.exists(adapter_config_path)
+      rank = None
+      if is_lora:
+        adapter_config = _read_adapter_config(adapter_config_path)
+        rank = adapter_config.get("r")
+      return {"base_model": saved["base_model"], "is_lora": is_lora, "lora_rank": rank, "type": "weights_info"}
+    except FileNotFoundError:
+      pass
+
+  # LoRA sampler checkpoints are frozen adapter snapshots without metadata.json.
+  if sampler_weights_dir:
+    lora_info = _lora_adapter_info(os.path.join(TMP_DIR, "sampler_lora", snapshot_name(path), "adapter_config.json"))
+    if lora_info is not None:
+      return lora_info
+
+    # A single-process LoRA trainer saves only its latest adapter under TMP_DIR/peft/<owner>.
+    parts = _tinker_checkpoint_parts(path, "sampler_weights")
+    if parts is not None:
+      owner, name = parts
+      peft_dir = os.path.join(TMP_DIR, "peft", owner)
+      if _saved_peft_alias(os.path.join(peft_dir, "metadata.json")) == name:
+        lora_info = _lora_adapter_info(os.path.join(peft_dir, "adapter_config.json"))
+        if lora_info is not None:
+          return lora_info
+
+  raise HTTPException(status_code=404, detail=f"No checkpoint at {path}")
+
+
+def _lora_adapter_info(adapter_config_path: str) -> dict[str, Any] | None:
+  if not visible(Path(adapter_config_path)):
+    return None
+  try:
+    adapter_config = _read_adapter_config(adapter_config_path)
+  except FileNotFoundError:
+    return None
+  base_model = adapter_config.get("base_model_name_or_path")
+  if not isinstance(base_model, str) or not base_model:
+    raise ValueError("Checkpoint adapter config must specify base_model_name_or_path")
+  return {"base_model": base_model, "is_lora": True, "lora_rank": adapter_config.get("r"), "type": "weights_info"}
+
+
+def _saved_peft_alias(metadata_path: str) -> str | None:
+  if not visible(Path(metadata_path)):
+    return None
+  try:
+    with open(metadata_path) as f:
+      saved = json.load(f)
+  except FileNotFoundError:
+    return None
+  if not isinstance(saved, dict) or not isinstance(saved.get("alias"), str):
+    return None
+  return saved["alias"]
+
+
+def _read_adapter_config(config_path: str) -> dict[str, Any]:
+  with open(config_path) as f:
+    adapter_config = json.load(f)
+  if not isinstance(adapter_config, dict):
+    raise ValueError("Checkpoint adapter config must be an object")
+  return adapter_config
 
 
 # *** SamplingClient endpoints ***
