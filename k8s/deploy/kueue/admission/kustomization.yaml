@@ -1,0 +1,55 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: open-rl-api-server
+      spec:
+        template:
+          spec:
+            containers:
+              - name: api-server
+                envFrom:
+                  - configMapRef:
+                      name: open-rl-admission
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: open-rl-scheduler
+      spec:
+        template:
+          spec:
+            containers:
+              - name: manager
+                envFrom:
+                  - configMapRef:
+                      name: open-rl-admission
+  # GPU-only installations need no cross-namespace pod or ResourceSlice access.
+  # For TPU host memory accounting, see the optional list permission in ../README.md.
+  - target:
+      kind: ClusterRole
+      name: open-rl-fleet-reader
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: open-rl-plugin-node-reader
+      - op: replace
+        path: /rules
+        value:
+          - apiGroups: [""]
+            resources: ["nodes"]
+            verbs: ["get", "list", "watch"]
+  - target:
+      kind: ClusterRoleBinding
+      name: open-rl-fleet-reader
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: open-rl-plugin-node-reader-ns
+      - op: replace
+        path: /roleRef/name
+        value: open-rl-plugin-node-reader

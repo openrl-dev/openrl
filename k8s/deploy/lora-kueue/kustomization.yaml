@@ -1,0 +1,30 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: openrl-system
+resources:
+  - ../lora
+components:
+  - ../kueue/admission
+
+configMapGenerator:
+  - name: open-rl-admission
+    literals:
+      - OPEN_RL_KUEUE_QUEUE=openrl-lq
+      - OPEN_RL_GPU_ALLOCATOR=device-plugin
+
+# Derive the binding here. The component runs before the overlay sets the namespace.
+replacements:
+  - source:
+      kind: Deployment
+      name: open-rl-scheduler
+      fieldPath: metadata.namespace
+    targets:
+      - select:
+          kind: ClusterRoleBinding
+        fieldPaths: [subjects.0.namespace]
+      - select:
+          kind: ClusterRoleBinding
+        fieldPaths: [metadata.name]
+        options:
+          delimiter: "-"
+          index: 5

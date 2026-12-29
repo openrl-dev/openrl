@@ -18,6 +18,9 @@ configMapGenerator:
       # Opt in for mixed GPU sizes; publish this MiB label on every GPU ResourceFlavor and matching node.
       # - OPEN_RL_GPU_MEMORY_LABEL=nvidia.com/gpu.memory
 
+components:
+  - admission
+
 patches:
   # Never manage or delete a pre-existing namespace from this overlay.
   - patch: |-
@@ -36,50 +39,9 @@ patches:
           spec:
             containers:
               - name: api-server
-                envFrom:
-                  - configMapRef:
-                      name: open-rl-admission
                 env:
                   - name: OPEN_RL_ENABLE_FFT
                     value: "true"
-  - patch: |-
-      apiVersion: apps/v1
-      kind: Deployment
-      metadata:
-        name: open-rl-scheduler
-      spec:
-        template:
-          spec:
-            containers:
-              - name: manager
-                envFrom:
-                  - configMapRef:
-                      name: open-rl-admission
-  # GPU-only installations need no cross-namespace pod or ResourceSlice access.
-  # For TPU host memory accounting, see the optional list permission in README.md.
-  - target:
-      kind: ClusterRole
-      name: open-rl-fleet-reader
-    patch: |-
-      - op: replace
-        path: /metadata/name
-        value: open-rl-plugin-node-reader
-      - op: replace
-        path: /rules
-        value:
-          - apiGroups: [""]
-            resources: ["nodes"]
-            verbs: ["get", "list", "watch"]
-  - target:
-      kind: ClusterRoleBinding
-      name: open-rl-fleet-reader
-    patch: |-
-      - op: replace
-        path: /metadata/name
-        value: open-rl-plugin-node-reader-ns
-      - op: replace
-        path: /roleRef/name
-        value: open-rl-plugin-node-reader
 
 # Derive the ClusterRoleBinding name and service account namespace from this installation.
 replacements:

@@ -336,6 +336,7 @@ release-bundle:
 	@test -n "$(VERSION)" || { echo "Set VERSION=<tag>, e.g. VERSION=v0.0.1"; exit 2; }
 	@rm -rf $(DIST_DIR) && mkdir -p $(DIST_DIR)
 	@$(MAKE) --no-print-directory render OVERLAY=k8s/deploy/lora VERSION=$(VERSION) > $(DIST_DIR)/openrl-lora.yaml
+	@$(MAKE) --no-print-directory render OVERLAY=k8s/deploy/lora-kueue VERSION=$(VERSION) > $(DIST_DIR)/openrl-lora-kueue.yaml
 	@$(MAKE) --no-print-directory render OVERLAY=k8s/deploy/fft VERSION=$(VERSION) > $(DIST_DIR)/openrl-fft.yaml
 	@$(MAKE) --no-print-directory render OVERLAY=k8s/deploy/dcgm VERSION=$(VERSION) > $(DIST_DIR)/openrl-dcgm.yaml
 	@$(MAKE) --no-print-directory skill-bundle VERSION=$(VERSION)

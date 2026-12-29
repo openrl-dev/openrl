@@ -7,6 +7,19 @@ in its own namespace borrowing idle GPUs from a shared Cohort or inside a
 specific team's namespace using that team's fixed quota. OpenRL does not
 authenticate team membership or accept a queue name from client metadata.
 
+## LoRA in a new namespace
+
+The `openrl-lora-kueue.yaml` release bundle creates `openrl-system` and the
+`open-rl-shared-pvc` claim (1 TiB, `standard-rwx`). It uses the GPU device
+plugin and leaves full fine-tuning off. If your platform already manages the
+namespace and shared claim, use the [existing overlay](kustomization.yaml) below.
+
+Enable Kueue's plain Pod integration and provide a `LocalQueue` named
+`openrl-lq` in `openrl-system` before submitting jobs. The bundle does not
+create queues or set quotas. To use a different queue, set
+`OPEN_RL_KUEUE_QUEUE` in the [LoRA overlay](../lora-kueue/kustomization.yaml)
+and run `make render OVERLAY=k8s/deploy/lora-kueue VERSION=<tag>`.
+
 ## Configure an installation
 
 1. Enable [Kueue's plain Pod integration](https://kueue.sigs.k8s.io/docs/tasks/run/plain_pods/)
