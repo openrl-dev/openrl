@@ -1,5 +1,6 @@
 # Shared trainer worker logic for causal-LM forward/backward and generation.
 
+import contextlib
 import math
 import os
 import sys
@@ -53,16 +54,142 @@ def validate_topk_token_ids(topk_token_ids: torch.Tensor, vocab_size: int) -> No
     raise ValueError(f"topk_token_ids contains out-of-bounds token ID (min={min_id}, max={max_id}, vocab_size={vocab_size})")
 
 
+class _LinearOutFP32(torch.autograd.Function):
+  """BF16/FP16 linear projection emitting FP32 logits via ``torch.mm(..., out_dtype=float32)``.
+
+  PyTorch's ``aten::mm.dtype`` has no built-in autograd derivative, so this custom
+  function provides the exact backward pass with zero FP32 weight copies.
+  """
+
+  @staticmethod
+  def forward(ctx, hidden: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    orig_shape = hidden.shape
+    hidden_2d = hidden.reshape(-1, orig_shape[-1]).contiguous()
+    ctx.save_for_backward(hidden_2d, weight)
+    ctx.orig_shape = orig_shape
+    ctx.bias_dtype = bias.dtype if bias is not None else None
+    with torch.amp.autocast(device_type="cuda", enabled=False):
+      logits = torch.mm(hidden_2d, weight.t(), out_dtype=torch.float32)
+      if bias is not None:
+        logits = logits + bias.float()
+    return logits.reshape(*orig_shape[:-1], weight.shape[0])
+
+  @staticmethod
+  def backward(ctx, grad_output: torch.Tensor):
+    hidden_2d, weight = ctx.saved_tensors
+    grad_2d = grad_output.reshape(-1, weight.shape[0])
+    with torch.amp.autocast(device_type="cuda", enabled=False):
+      grad_low = grad_2d.to(hidden_2d.dtype).contiguous()
+      grad_hidden = torch.mm(grad_low, weight).reshape(ctx.orig_shape) if ctx.needs_input_grad[0] else None
+      grad_weight = torch.mm(grad_low.t(), hidden_2d) if ctx.needs_input_grad[1] else None
+      grad_bias = grad_2d.float().sum(dim=0).to(ctx.bias_dtype) if (ctx.bias_dtype is not None and ctx.needs_input_grad[2]) else None
+    return grad_hidden, grad_weight, grad_bias
+
+
+def project_lm_head_weight_fp32(
+  hidden: torch.Tensor,
+  weight: torch.Tensor,
+  bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+  """Project ``hidden`` through ``weight`` into fp32 logits without bf16/fp16 output truncation.
+
+  On CUDA with bf16/fp16 inputs, ``_LinearOutFP32`` keeps Tensor Core execution with zero extra
+  weight memory (avoiding a multi-GiB fp32 copy of ``lm_head.weight``).
+  On CPU (where ``aten::mm.dtype`` is unavailable), falls back to ``F.linear`` in fp32.
+  """
+  if hidden.dtype == torch.float32 and weight.dtype == torch.float32 and (bias is None or bias.dtype == torch.float32):
+    with torch.amp.autocast(device_type=hidden.device.type, enabled=False) if hidden.device.type in ("cuda", "cpu") else contextlib.nullcontext():
+      return torch.nn.functional.linear(hidden, weight, bias)
+  if (
+    hidden.is_cuda
+    and weight.is_cuda
+    and hidden.device == weight.device
+    and (bias is None or bias.device == hidden.device)
+    and not hasattr(hidden, "_local_tensor")
+    and not hasattr(weight, "_local_tensor")
+    and hidden.dtype == weight.dtype
+    and hidden.dtype in (torch.bfloat16, torch.float16)
+  ):
+    return _LinearOutFP32.apply(hidden, weight, bias)
+  amp_ctx = torch.amp.autocast(device_type=hidden.device.type, enabled=False) if hidden.device.type in ("cuda", "cpu") else contextlib.nullcontext()
+  with amp_ctx:
+    return torch.nn.functional.linear(hidden.float(), weight.float(), bias.float() if bias is not None else None)
+
+
+def _has_module_hooks(module: torch.nn.Module) -> bool:
+  return bool(
+    module._forward_pre_hooks
+    or module._forward_hooks
+    or module._backward_pre_hooks
+    or module._backward_hooks
+    or getattr(module, "_hf_hook", None) is not None
+  )
+
+
+def _is_materialized_linear_on(module: torch.nn.Module, device: torch.device) -> bool:
+  return (
+    type(module) is torch.nn.Linear
+    and not module.weight.is_meta
+    and module.weight.device == device
+    and (module.bias is None or (not module.bias.is_meta and module.bias.device == device))
+  )
+
+
+def project_lm_head_fp32(head: torch.nn.Module, hidden: torch.Tensor) -> torch.Tensor:
+  """Run ``head(hidden)`` and return fp32 logits, avoiding bf16/fp16 truncation for plain or PEFT-LoRA Linear heads."""
+  if not isinstance(hidden, torch.Tensor) or _has_module_hooks(head):
+    return head(hidden).float()
+  if (
+    _is_materialized_linear_on(head, hidden.device)
+    and hidden.dtype in (torch.bfloat16, torch.float16)
+    and hidden.device.type in ("cuda", "cpu")
+    and not hasattr(head.weight, "_local_tensor")
+    and head.weight.dtype == hidden.dtype
+  ):
+    return project_lm_head_weight_fp32(hidden, head.weight, head.bias)
+  # Handle PEFT LoRA-wrapped untied lm_head (train_unembed=True) without falling back to bf16 base truncation.
+  base_layer = getattr(head, "base_layer", None)
+  if (
+    _is_materialized_linear_on(base_layer, hidden.device)
+    and hidden.dtype in (torch.bfloat16, torch.float16)
+    and hidden.device.type in ("cuda", "cpu")
+    and hasattr(head, "lora_A")
+    and hasattr(head, "lora_B")
+    and not getattr(head, "merged", False)
+    and not getattr(head, "lora_magnitude_vector", None)
+    and not _has_module_hooks(base_layer)
+  ):
+    active_adapters = [] if getattr(head, "disable_adapters", False) else [a for a in getattr(head, "active_adapters", ()) if a in head.lora_A]
+    if all(
+      not _has_module_hooks(head.lora_A[a])
+      and not _has_module_hooks(head.lora_B[a])
+      and not head.lora_A[a].weight.is_meta
+      and not head.lora_B[a].weight.is_meta
+      and head.lora_A[a].weight.device == hidden.device
+      and head.lora_B[a].weight.device == hidden.device
+      for a in active_adapters
+    ):
+      logits = project_lm_head_fp32(base_layer, hidden)
+      for active_adapter in active_adapters:
+        lora_a = head.lora_A[active_adapter]
+        lora_b = head.lora_B[active_adapter]
+        dropout = head.lora_dropout[active_adapter]
+        scaling = head.scaling[active_adapter]
+        x = hidden.to(lora_a.weight.dtype)
+        logits = logits + lora_b(lora_a(dropout(x))).float() * scaling
+      return logits
+  return head(hidden).float()
+
+
 def chunk_target_logprobs(head: torch.nn.Module, softcap: float | None, hidden: torch.Tensor, target_token_ids: torch.Tensor) -> torch.Tensor:
   """logit[target] - logsumexp(logits) for one chunk of positions."""
   # torch_tpu's fused eager mode defers execution and would otherwise fuse every chunk into one program with all logits live.
   if hidden.device.type == "tpu":
     torch.accelerator.synchronize()
-  logits = head(hidden)
+  # Project directly to fp32 (avoiding bf16 output truncation) and apply softcap in fp32.
+  logits = project_lm_head_fp32(head, hidden)
   if softcap is not None:
     logits = torch.tanh(logits / softcap) * softcap
-  # fp32 for an accurate logsumexp over a large vocab; this copy is only chunk-sized.
-  logits = logits.float()
   return logits.gather(dim=-1, index=target_token_ids.unsqueeze(-1)).squeeze(-1) - torch.logsumexp(logits, dim=-1)
 
 
@@ -84,10 +211,9 @@ def chunk_target_and_topk_logprobs(
   # Match chunk_target_logprobs: keep torch_tpu fused eager mode from fusing every chunk into one all-logits program.
   if hidden.device.type == "tpu":
     torch.accelerator.synchronize()
-  logits = head(hidden)
+  logits = project_lm_head_fp32(head, hidden)
   if softcap is not None:
     logits = torch.tanh(logits / softcap) * softcap
-  logits = logits.float()
   if top_p < 1.0 or temperature != 1.0:
     logits = losses.apply_top_p(logits, top_p=top_p, temperature=temperature)
   lse = torch.logsumexp(logits, dim=-1)
@@ -815,7 +941,7 @@ class BaseTrainerWorker:
       actual_topk_k = 0
       for token_step_idx in range(len(generated_tokens)):
         score_tensor = outputs.scores[token_step_idx]
-        logprob_dist = torch.nn.functional.log_softmax(score_tensor[seq_idx], dim=-1)
+        logprob_dist = torch.nn.functional.log_softmax(score_tensor[seq_idx].float(), dim=-1)
         token_id = generated_tokens[token_step_idx]
         logprob = logprob_dist[token_id].item()
         logprobs.append(self.sanitize_float(logprob))
@@ -840,7 +966,7 @@ class BaseTrainerWorker:
     with torch.no_grad():
       attention_mask = torch.ones_like(input_tensor)
       outputs = model(input_tensor, attention_mask=attention_mask)
-      logprob_dist = torch.nn.functional.log_softmax(outputs.logits[0, :-1], dim=-1)
+      logprob_dist = torch.nn.functional.log_softmax(outputs.logits[0, :-1].float(), dim=-1)
 
     prompt_tokens = input_tensor[0].tolist()
     prompt_logprobs: list[float | None] = [None]

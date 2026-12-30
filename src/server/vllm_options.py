@@ -73,11 +73,19 @@ def logprobs_engine_kwargs() -> dict[str, Any]:
   return kwargs
 
 
+def _gpu_fp32_head_overrides() -> dict[str, Any]:
+  """Keep ``lm_head`` output in FP32 on GPU BF16/FP8 samplers to match the trainer's FP32 head projection."""
+  if on_tpu_platform() or os.getenv("OPEN_RL_FP8_LM_HEAD") == "1":
+    return {}
+  return {"head_dtype": "float32"}
+
+
 def sampler_precision_engine_kwargs(is_lora: bool) -> tuple[dict[str, Any], dict[str, Any]]:
   """Return ``(engine_kwargs, hf_overrides)`` for ``OPEN_RL_SAMPLER_DTYPE``.
 
   - ``float32``: full FP32 weights, activations, and KV cache.
-  - ``bfloat16``: BF16 weights, activations, and KV cache.
+  - ``bfloat16``: BF16 weights, activations, and KV cache (with ``head_dtype="float32"``
+    on GPU unless ``OPEN_RL_FP8_LM_HEAD=1``).
   - ``fp8``: on TPU, vLLM-TPU's online FP8 (``quantization="fp8"``,
     ``kv_cache_dtype="auto"``) with no ``hf_overrides``: per-output-channel W8
     (``float8_e4m3fn``) + dynamic per-token A8 linear layers, with BF16 KV
@@ -95,7 +103,7 @@ def sampler_precision_engine_kwargs(is_lora: bool) -> tuple[dict[str, Any], dict
   if sampler_dtype == "float32":
     return {"dtype": "float32"}, {}
   if sampler_dtype == "bfloat16":
-    return {"dtype": "bfloat16"}, {}
+    return {"dtype": "bfloat16"}, _gpu_fp32_head_overrides()
   if sampler_dtype in ("fp8_per_block", "fp8_per_tensor"):
     if on_tpu_platform():
       raise ValueError(
@@ -103,11 +111,11 @@ def sampler_precision_engine_kwargs(is_lora: bool) -> tuple[dict[str, Any], dict
       )
     if sampler_dtype == "fp8_per_tensor":
       return {"dtype": "bfloat16", "quantization": "fp8_per_tensor", "kv_cache_dtype": "fp8"}, {}
-    return {"dtype": "bfloat16", "quantization": "fp8_per_block", "kv_cache_dtype": "auto"}, {"head_dtype": "float32"}
+    return {"dtype": "bfloat16", "quantization": "fp8_per_block", "kv_cache_dtype": "auto"}, _gpu_fp32_head_overrides()
   if sampler_dtype == "fp8":
     if on_tpu_platform():
       return {"dtype": "bfloat16", "quantization": TPU_FP8_QUANTIZATION, "kv_cache_dtype": "auto"}, {}
-    return {"dtype": "bfloat16", "quantization": "fp8_per_block", "kv_cache_dtype": "auto"}, {"head_dtype": "float32"}
+    return {"dtype": "bfloat16", "quantization": "fp8_per_block", "kv_cache_dtype": "auto"}, _gpu_fp32_head_overrides()
   raise ValueError(
     f"OPEN_RL_SAMPLER_DTYPE must be float32, bfloat16, fp8, fp8_per_block, or fp8_per_tensor on a sampler worker, got {sampler_dtype!r}"
   )
