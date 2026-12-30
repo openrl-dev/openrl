@@ -299,7 +299,10 @@ class WeightTransferEngineTest(unittest.TestCase):
   def test_check_weight_dtype_validates_metadata(self):
     check_weight_dtype({}, torch.bfloat16)
     check_weight_dtype({"dtype": "bfloat16"}, torch.bfloat16)
+    check_weight_dtype({"dtype": "float16"}, torch.bfloat16)
     check_weight_dtype({"dtype": "float32"}, torch.bfloat16)
+    with self.assertLogs("server.delta_weight_transfer_engine", level="WARNING"):
+      check_weight_dtype({"dtype": "float16"}, torch.bfloat16)
     with self.assertRaisesRegex(ValueError, "Unsupported checkpoint dtype"):
       check_weight_dtype({"dtype": "int8"}, torch.bfloat16)
 

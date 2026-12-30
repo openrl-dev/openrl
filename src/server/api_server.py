@@ -365,7 +365,9 @@ class Settings(BaseModel):
     description=(
       "The precision mode of the vLLM sampler: bfloat16, float32, fp8 "
       "(platform-appropriate FP8; on TPU uses vLLM-TPU online FP8, on GPU uses blockwise FP8), "
-      "fp8_per_block (GPU-only), or fp8_per_tensor (GPU-only)."
+      "fp8_per_block (GPU-only), or fp8_per_tensor (GPU-only). "
+      "When unset, defaults to matching the trainer's compute dtype (bfloat16 on TPU and BF16-capable GPUs) "
+      "with FP32 lm_head output on GPU BF16/FP8 samplers (unless OPEN_RL_FP8_LM_HEAD=1)."
     ),
   )
   master_dtype: Dtype | None = Field(

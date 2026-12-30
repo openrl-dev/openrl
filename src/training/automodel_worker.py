@@ -42,7 +42,7 @@ from transformers import AutoConfig, AutoTokenizer
 
 from training import losses
 from training.distributed import is_primary
-from training.trainer_worker import BaseTrainerWorker, Datum, validate_topk_token_ids
+from training.trainer_worker import BaseTrainerWorker, Datum, project_lm_head_weight_fp32, validate_topk_token_ids
 from training.types import FFTConfig, LoraConfig
 
 TMP_DIR = os.getenv("OPEN_RL_TMP_DIR", "/tmp/open-rl")
@@ -119,7 +119,7 @@ def initialize_single_process_group(device: torch.device) -> None:
 
 def chunk_target_logprob(hidden: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor, softcap: float | None) -> torch.Tensor:
   """logit[target] - logsumexp for one chunk of hidden states."""
-  logits = torch.nn.functional.linear(hidden, weight).float()
+  logits = project_lm_head_weight_fp32(hidden, weight)
   if softcap is not None:
     logits = softcap * torch.tanh(logits / softcap)
   return logits.gather(dim=-1, index=targets.unsqueeze(-1)).squeeze(-1) - torch.logsumexp(logits, dim=-1)
@@ -135,7 +135,7 @@ def chunk_target_and_topk_logprob(
   topk_token_ids: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
   """Chunked target and optional top-K logprobs with fp32 top-p / temperature replay."""
-  logits = torch.nn.functional.linear(hidden, weight).float()
+  logits = project_lm_head_weight_fp32(hidden, weight)
   if softcap is not None:
     logits = softcap * torch.tanh(logits / softcap)
   if top_p < 1.0 or temperature != 1.0:

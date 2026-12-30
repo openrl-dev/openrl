@@ -88,6 +88,32 @@ class ServeArgsTest(unittest.TestCase):
       args = engine_args(is_lora=False)
       self.assertEqual(args["hf_overrides"], {"architectures": ["Gemma4ForCausalLM"], "head_dtype": "float32"})
 
+  def test_unset_sampler_dtype_defaults_to_bf16_with_fp32_head_on_bf16_gpu(self) -> None:
+    with (
+      patch.dict(os.environ, {}, clear=True),
+      patch("server.vllm_options.on_tpu_platform", return_value=False),
+      patch("torch.cuda.is_available", return_value=True),
+      patch("torch.cuda.is_bf16_supported", return_value=True),
+    ):
+      args = engine_args(is_lora=False)
+      self.assertEqual(args["dtype"], "bfloat16")
+      self.assertEqual(args["hf_overrides"], {"head_dtype": "float32"})
+    with (
+      patch.dict(os.environ, {}, clear=True),
+      patch("server.vllm_options.on_tpu_platform", return_value=False),
+      patch("torch.cuda.is_available", return_value=True),
+      patch("torch.cuda.is_bf16_supported", return_value=False),
+    ):
+      self.assertEqual(engine_args(is_lora=False)["dtype"], "float32")
+      self.assertNotIn("dtype", engine_args(is_lora=True))
+    with (
+      patch.dict(os.environ, {}, clear=True),
+      patch("server.vllm_options.on_tpu_platform", return_value=True),
+    ):
+      tpu_args = engine_args(is_lora=False)
+      self.assertEqual(tpu_args["dtype"], "bfloat16")
+      self.assertNotIn("hf_overrides", tpu_args)
+
 
 class TpuFp8SamplerOptionsTest(unittest.TestCase):
   def test_tpu_fp8_engine_args_and_serve_flags(self) -> None:

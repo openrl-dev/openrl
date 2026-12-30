@@ -41,15 +41,15 @@ def read_weight_metadata(path: Path) -> dict:
 
 
 def check_weight_dtype(metadata: dict, engine_dtype: torch.dtype) -> None:
-  """Validate checkpoint metadata dtype and log when cross-precision casting applies."""
+  """Validate checkpoint metadata dtype and warn when cross-precision casting applies."""
   saved = metadata.get("dtype")
   if saved is None:
     return
-  if saved not in ("float32", "bfloat16"):
-    raise ValueError(f"Unsupported checkpoint dtype {saved!r}; expected float32 or bfloat16")
+  if saved not in ("float32", "bfloat16", "float16"):
+    raise ValueError(f"Unsupported checkpoint dtype {saved!r}; expected float32, bfloat16, or float16")
   running = DTYPE_NAMES.get(engine_dtype, str(engine_dtype))
   if saved != running:
-    logger.info("Cross-precision weight transfer: loading weights saved in %s into sampler running in %s", saved, running)
+    logger.warning("Cross-precision weight transfer: loading weights saved in %s into sampler running in %s", saved, running)
 
 
 def _quantize_lm_head_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int, int]:
@@ -216,8 +216,15 @@ class DeltaSnapshotWeightTransferEngine(WeightTransferEngine):
     files = [str(p) for p in checkpoint_files(str(base))]
     if not files:
       raise ValueError(f"Cannot initialize CPU shadow for sparse delta reload: no safetensors found for base_model={base!r}")
-    self._cpu_shadow = {name: tensor.detach().cpu().clone() for name, tensor in safetensors_weights_iterator(files, use_tqdm_on_load=False)}
-    logger.info("Initialized CPU BF16/FP32 weight shadow (%d tensors) from %s", len(self._cpu_shadow), base)
+    engine_dtype = getattr(getattr(self, "model_config", None), "dtype", None)
+    target_dtype = engine_dtype if engine_dtype in (torch.bfloat16, torch.float32, torch.float16) else None
+    self._cpu_shadow = {}
+    for name, tensor in safetensors_weights_iterator(files, use_tqdm_on_load=False):
+      cpu_t = tensor.detach().cpu()
+      if target_dtype is not None and cpu_t.is_floating_point():
+        cpu_t = cpu_t.to(dtype=target_dtype)
+      self._cpu_shadow[name] = cpu_t.clone()
+    logger.info("Initialized CPU BF16/FP32 weight shadow (%d tensors, target_dtype=%s) from %s", len(self._cpu_shadow), target_dtype, base)
     return self._cpu_shadow
 
   def _reload(self, weights) -> None:
@@ -238,10 +245,22 @@ class DeltaSnapshotWeightTransferEngine(WeightTransferEngine):
         raise ValueError(f"Sparse patch layer {patch.name!r} missing from base checkpoint shadow")
       if tuple(shadow[patch.name].shape) != patch.shape:
         raise ValueError(f"Sparse patch shape {patch.shape} != shadow shape {tuple(shadow[patch.name].shape)} for {patch.name!r}")
+    cast_pairs: set[tuple[str, str]] = set()
+    cast_layers = 0
     for patch in patches:
       assert patch.indices is not None
       dst = shadow[patch.name]
+      if patch.values.dtype != dst.dtype:
+        cast_layers += 1
+        cast_pairs.add((str(patch.values.dtype).removeprefix("torch."), str(dst.dtype).removeprefix("torch.")))
       dst.view(-1)[patch.indices.to(torch.long)] = patch.values.to(dtype=dst.dtype)
+    if cast_layers:
+      logger.warning(
+        "Cross-precision sparse delta applied to CPU shadow: cast %d/%d layer(s) (%s)",
+        cast_layers,
+        len(patches),
+        ", ".join(f"{src}->{dst_dt}" for src, dst_dt in sorted(cast_pairs)),
+      )
     self._reload(list(shadow.items()))
     logger.info("Applied %d sparse patches via local CPU shadow (FP8 path) from %s", len(patches), path)
     del patches

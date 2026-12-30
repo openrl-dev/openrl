@@ -411,6 +411,7 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
       self.generation_config.save_pretrained(state_path)
     if self.tokenizer is not None:
       self.tokenizer.save_pretrained(state_path)
+    saved_dtype = next((str(v.dtype).removeprefix("torch.") for v in hf_state.values() if v.is_floating_point()), None)
     metadata = {
       "base_model": self.base_model_name,
       "created_at": datetime.now().isoformat(),
@@ -418,6 +419,7 @@ class TorchTitanFFTTrainingWorker(FFTTrainingWorker):
       "has_optimizer": False,
       "model_id": model_id,
       "timestamp": time.time(),
+      **({"dtype": saved_dtype} if saved_dtype is not None else {}),
     }
     with open(os.path.join(state_path, "metadata.json"), "w") as f:
       json.dump(metadata, f)

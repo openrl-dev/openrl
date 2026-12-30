@@ -168,6 +168,21 @@ class FFTTrainingWorker(BaseTrainerWorker):
 
     self.model.train()
 
+  def _model_dtype_name(self) -> str | None:
+    """Dominant floating-point parameter dtype by element count (works even when offloaded)."""
+    if self.model is None:
+      return None
+    counts: dict[torch.dtype, int] = {}
+    for param in self.model.parameters():
+      if not param.is_floating_point():
+        continue
+      numel = self._param_shadow[param][1].numel() if param in self._param_shadow else param.numel()
+      counts[param.dtype] = counts.get(param.dtype, 0) + max(1, numel)
+    if not counts:
+      return None
+    dominant = max(counts.items(), key=lambda item: item[1])[0]
+    return str(dominant).removeprefix("torch.")
+
   def _prepare_for_save(self) -> bool:
     was_offloaded = self._is_offloaded
     if was_offloaded and self.model is not None:
@@ -203,12 +218,14 @@ class FFTTrainingWorker(BaseTrainerWorker):
     finally:
       self._cleanup_after_save(was_offloaded)
 
+    dtype_name = self._model_dtype_name()
     metadata = {
       "base_model": self.base_model_name,
       "created_at": datetime.now().isoformat(),
       "kind": "weights",
       "model_id": alias,
       "timestamp": time.time(),
+      **({"dtype": dtype_name} if dtype_name is not None else {}),
       **({"master_dtype": self.master_dtype_name} if self.master_dtype_name is not None else {}),
     }
     with open(os.path.join(save_path, "metadata.json"), "w") as f:
@@ -247,6 +264,7 @@ class FFTTrainingWorker(BaseTrainerWorker):
     finally:
       self._cleanup_after_save(was_offloaded)
 
+    dtype_name = self._model_dtype_name()
     metadata = {
       "base_model": self.base_model_name,
       "created_at": datetime.now().isoformat(),
@@ -254,6 +272,7 @@ class FFTTrainingWorker(BaseTrainerWorker):
       "has_optimizer": False,
       "model_id": model_id,
       "timestamp": time.time(),
+      **({"dtype": dtype_name} if dtype_name is not None else {}),
       **({"master_dtype": self.master_dtype_name} if self.master_dtype_name is not None else {}),
     }
     with open(os.path.join(state_path, "metadata.json"), "w") as f:
@@ -313,6 +332,7 @@ class FFTTrainingWorker(BaseTrainerWorker):
       f"changed={total_changed}/{total_elements} ({100.0 * total_changed / max(1, total_elements):.2f}%) across {len(layer_names_list)} layers"
     )
 
+    dtype_name = self._model_dtype_name()
     metadata = {
       "base_model": self.base_model_name,
       "created_at": datetime.now().isoformat(),
@@ -329,6 +349,7 @@ class FFTTrainingWorker(BaseTrainerWorker):
       "parent": self.delta_from[-1] if self.delta_from else None,
       "bases": list(dict.fromkeys(self.delta_from + self.sampler_saves)),
       "timestamp": time.time(),
+      **({"dtype": dtype_name} if dtype_name is not None else {}),
     }
     with open(os.path.join(state_path, "metadata.json"), "w") as f:
       json.dump(metadata, f)
