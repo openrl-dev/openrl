@@ -40,9 +40,16 @@ class SamplerPrecisionEngineKwargsTest(unittest.TestCase):
       self.assertEqual(sampler_precision_engine_kwargs(is_lora=True), ({}, {}))
 
   def test_bfloat16_and_float32(self) -> None:
-    with patch.dict(os.environ, {"OPEN_RL_SAMPLER_DTYPE": "bfloat16"}, clear=True):
+    with patch.dict(os.environ, {"OPEN_RL_SAMPLER_DTYPE": "bfloat16"}, clear=True), patch("server.vllm_options.on_tpu_platform", return_value=False):
+      self.assertEqual(sampler_precision_engine_kwargs(is_lora=False), ({"dtype": "bfloat16"}, {"head_dtype": "float32"}))
+      self.assertEqual(sampler_precision_engine_kwargs(is_lora=True), ({"dtype": "bfloat16"}, {"head_dtype": "float32"}))
+    with (
+      patch.dict(os.environ, {"OPEN_RL_SAMPLER_DTYPE": "bfloat16", "OPEN_RL_FP8_LM_HEAD": "1"}, clear=True),
+      patch("server.vllm_options.on_tpu_platform", return_value=False),
+    ):
       self.assertEqual(sampler_precision_engine_kwargs(is_lora=False), ({"dtype": "bfloat16"}, {}))
-      self.assertEqual(sampler_precision_engine_kwargs(is_lora=True), ({"dtype": "bfloat16"}, {}))
+    with patch.dict(os.environ, {"OPEN_RL_SAMPLER_DTYPE": "bfloat16"}, clear=True), patch("server.vllm_options.on_tpu_platform", return_value=True):
+      self.assertEqual(sampler_precision_engine_kwargs(is_lora=False), ({"dtype": "bfloat16"}, {}))
     with patch.dict(os.environ, {"OPEN_RL_SAMPLER_DTYPE": "float32"}, clear=True):
       self.assertEqual(sampler_precision_engine_kwargs(is_lora=False), ({"dtype": "float32"}, {}))
 
@@ -61,6 +68,9 @@ class SamplerPrecisionEngineKwargsTest(unittest.TestCase):
         self.assertEqual(cli[cli.index("--kv-cache-dtype") + 1], "auto")
         self.assertIn("--hf-overrides", cli)
         self.assertEqual(json.loads(cli[cli.index("--hf-overrides") + 1]), {"head_dtype": "float32"})
+      with self.subTest(mode=mode, fp8_head=True), patch.dict(os.environ, {"OPEN_RL_SAMPLER_DTYPE": mode, "OPEN_RL_FP8_LM_HEAD": "1"}, clear=True):
+        args = engine_args(is_lora=False)
+        self.assertNotIn("hf_overrides", args)
 
   def test_fp8_per_tensor_maps_to_per_tensor_with_fp8_kv_cache(self) -> None:
     with patch.dict(os.environ, {"OPEN_RL_SAMPLER_DTYPE": "fp8_per_tensor"}, clear=True):
