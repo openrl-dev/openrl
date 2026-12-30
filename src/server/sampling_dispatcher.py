@@ -265,6 +265,8 @@ class HttpSampler:
     self.loading: dict[str, asyncio.Task] = {}
     self.checking: dict[str, asyncio.Task] = {}
     self.paused: dict[str, float] = {}  # when each replica last paused to load weights
+    self.known_replicas: set[str] = set(urls)
+    self.stale_cache: set[str] = set()  # replicas whose weights changed without a confirmed prefix-cache reset
     self.checked: set[str] = set()  # replicas checked for a pause or an open update, checked again after a load of ours breaks off
 
   async def ensure_weights(self, revision: str) -> bool:
@@ -275,6 +277,7 @@ class HttpSampler:
       self.write_revision()
     target = revision or "default"
     urls = await self.list_replicas()
+    self.known_replicas = set(urls)
     for url in urls:
       if url not in self.checked and url not in self.loading and url not in self.checking:
         self.checking[url] = asyncio.create_task(self.check(url))
@@ -304,11 +307,20 @@ class HttpSampler:
     url = self.router
     response = await self.http.post(f"{url}/inference/v1/generate", json=body, timeout=None)
     # Envoy names the replica that answered. Its weights must still be the target, with no pause to load others since this was sent.
-    replica = f"http://{name}" if (name := response.headers.get("x-openrl-upstream")) else url
+    name = response.headers.get("x-openrl-upstream")
+    replica = f"http://{name}" if name else url
+
+    def paused_during() -> bool:
+      if name and replica in self.known_replicas:
+        return self.paused.get(replica, 0.0) >= sent
+      # Header missing or unrecognized format: fail closed if any replica paused after this request was sent.
+      return any(ts >= sent for ts in self.paused.values())
+
     # A 404 can be a just-frozen LoRA snapshot that the replica's view of the shared volume does not show yet.
     if response.status_code in (400, 422):
       return failed(f"Sampler rejected the request ({response.status_code}): {response.text[:500]}")
-    if response.status_code != 200 or await self.version_after_answer(replica) != target or self.paused.get(replica, 0.0) >= sent:
+    # Check pause state both before (short-circuiting /weight_info) and after (catching a load that starts mid-lookup).
+    if response.status_code != 200 or paused_during() or await self.version_after_answer(replica) != target or paused_during():
       return None
     try:
       return to_result(response.json(), r, compact=True)
@@ -342,12 +354,15 @@ class HttpSampler:
         raise RuntimeError(f"{url} holds {current!r}, not a revision delta {revision!r} applies on")
       self.paused[url] = time.monotonic()
       self.checked.discard(url)
+      self.stale_cache.add(url)
       await self.post(url, "/pause?mode=wait&clear_cache=false")
       await self.post(url, "/start_weight_update")
       await self.post(url, "/update_weights", {"update_info": {"target_weights_path": revision}})
       # Before the finish names the version, so a replica never reports the revision with the old weights' cache.
       if not await self.reset_prefix_cache(url):
         raise RuntimeError("vLLM did not reset the prefix cache")
+      await self.reset_encoder_cache(url)
+      self.stale_cache.discard(url)
       await self.post(url, "/finish_weight_update", {"weight_version": revision})
       await self.post(url, "/resume")
       self.checked.add(url)
@@ -365,14 +380,30 @@ class HttpSampler:
         return True
     return False
 
+  async def reset_encoder_cache(self, url: str) -> None:
+    """Reset vLLM's multimodal encoder cache when exposed by the server."""
+    response = await self.http.post(f"{url}/reset_encoder_cache", timeout=30)
+    if response.status_code in (404, 405, 501):
+      return
+    response.raise_for_status()
+
   async def check(self, url: str) -> None:
     """A replica's check on first sight and after a load fails. Any weight update a load left open is closed and its
     weights forgotten, paused or not, since a dispatcher stopped mid-update used to resume the replica. A failed or
     cut-off load leaves a replica paused, where the router would queue requests forever, so one found paused is resumed.
     It runs beside the dispatch, since a wedged replica can take minutes to answer."""
     try:
-      await self.forget_weights(url)
-      if (await self.http.get(f"{url}/is_paused", timeout=5)).raise_for_status().json()["is_paused"]:
+      had_open_update = await self.forget_weights(url)
+      if had_open_update:
+        self.stale_cache.add(url)
+      is_paused = (await self.http.get(f"{url}/is_paused", timeout=5)).raise_for_status().json()["is_paused"]
+      # Clear cached KV/encoder state before resuming whenever an update was interrupted, failed, or left the replica paused.
+      if had_open_update or is_paused or url in self.stale_cache:
+        if not await self.reset_prefix_cache(url):
+          raise RuntimeError("vLLM did not reset the prefix cache while recovering a failed weight update")
+        await self.reset_encoder_cache(url)
+        self.stale_cache.discard(url)
+      if is_paused:
         logger.info("Resuming %s, left paused by an earlier load", url)
         await self.post(url, "/resume")
       self.checked.add(url)
@@ -381,16 +412,17 @@ class HttpSampler:
     finally:
       self.checking.pop(url)
 
-  async def forget_weights(self, url: str) -> None:
+  async def forget_weights(self, url: str) -> bool:
     """Closes an update a cut-off load left active, which refuses every later start, and has the replica report
     UNKNOWN_WEIGHTS until a full load, since it may hold part of a revision. vLLM has no abort, but a bare finish closes
     an active update and is refused when none is, so a replica that was not updating keeps its version."""
     # It waits behind an update a dead dispatcher left running, but a wedged replica must not hold up the pool.
     response = await self.http.post(f"{url}/finish_weight_update", timeout=300)
     if response.status_code != 200:
-      return
+      return False
     logger.warning("Weights on %s may be partial, so it reports %r until a full load replaces them", url, UNKNOWN_WEIGHTS)
     await self.post(url, "/update_weight_version", {"new_version": UNKNOWN_WEIGHTS})
+    return True
 
   async def post(self, url: str, path: str, body: dict[str, Any] | None = None) -> httpx.Response:
     return (await self.http.post(url + path, json=body, timeout=None)).raise_for_status()

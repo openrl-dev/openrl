@@ -2,6 +2,8 @@ import asyncio
 import inspect
 import json
 import tempfile
+import time
+import unittest
 import uuid
 from pathlib import Path
 from unittest.mock import patch
@@ -276,3 +278,129 @@ class SamplingDispatcherTest(RedisTestCase):
     for r in [*big, small]:
       await until(lambda r=r: self.redis.llen(future_key(r["request_id"])))
     self.assertEqual(sent[:2], ["adapter-a", "adapter-b"])
+
+
+class HttpSamplerHardeningTest(unittest.IsolatedAsyncioTestCase):
+  async def test_failed_prefix_cache_reset_keeps_replica_paused_until_cache_clears(self):
+    calls: list[str] = []
+    state = {"version": "default", "paused": False, "updating": False, "allow_reset": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+      calls.append(request.url.path)
+      if request.url.path == "/weight_info":
+        return httpx.Response(200, json={"weight_version": state["version"]})
+      if request.url.path == "/pause":
+        state["paused"] = True
+        return httpx.Response(200, json={})
+      if request.url.path == "/is_paused":
+        return httpx.Response(200, json={"is_paused": state["paused"]})
+      if request.url.path == "/start_weight_update":
+        state["updating"] = True
+        return httpx.Response(200, json={})
+      if request.url.path == "/update_weights":
+        return httpx.Response(200, json={})
+      if request.url.path == "/reset_prefix_cache":
+        return httpx.Response(200, json={"success": state["allow_reset"]})
+      if request.url.path == "/reset_encoder_cache":
+        return httpx.Response(200, json={})
+      if request.url.path == "/finish_weight_update":
+        if not state["updating"]:
+          return httpx.Response(400, json={})
+        state["updating"] = False
+        return httpx.Response(200, json={})
+      if request.url.path == "/update_weight_version":
+        state["version"] = json.loads(request.content)["new_version"]
+        return httpx.Response(200, json={})
+      if request.url.path == "/resume":
+        state["paused"] = False
+        return httpx.Response(200, json={})
+      return httpx.Response(404)
+
+    with tempfile.TemporaryDirectory() as tmp:
+      rev = Path(tmp) / "rev-stale"
+      rev.mkdir()
+      (rev / "metadata.json").write_text(json.dumps({"format": "full"}))
+      replica_url = "http://10.0.0.1:23501"
+      async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        sampler = HttpSampler(http, "pool-1", "http://router:8081", [replica_url])
+        sampler.checked.add(replica_url)
+        with patch("server.sampling_dispatcher.asyncio.sleep", return_value=None):
+          sampler.loading[replica_url] = asyncio.current_task()
+          await sampler.load_weights(replica_url, str(rev))
+          # check() must NOT resume while /reset_prefix_cache still refuses after closing the failed update.
+          sampler.checking[replica_url] = asyncio.current_task()
+          await sampler.check(replica_url)
+          self.assertTrue(state["paused"])
+          self.assertFalse(state["updating"])
+          self.assertNotIn(replica_url, sampler.checked)
+          # Second check() while /reset_prefix_cache STILL fails (now with updating=False!) must still NOT resume.
+          sampler.checking[replica_url] = asyncio.current_task()
+          await sampler.check(replica_url)
+          self.assertTrue(state["paused"])
+          self.assertNotIn(replica_url, sampler.checked)
+          # Once prefix cache resets cleanly, a subsequent check() (still with updating=False) safely resumes the replica.
+          state["allow_reset"] = True
+          sampler.checking[replica_url] = asyncio.current_task()
+          await sampler.check(replica_url)
+          self.assertFalse(state["paused"])
+          self.assertIn(replica_url, sampler.checked)
+          self.assertIn("/reset_encoder_cache", calls)
+
+  async def test_unrecognized_upstream_header_fails_closed_when_any_replica_paused(self):
+    replica_url = "http://10.0.0.1:23501"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+      if request.url.path == "/inference/v1/generate":
+        return httpx.Response(
+          200,
+          headers={"x-openrl-upstream": "sampler-pod-0:23501"},
+          json={"choices": [CHOICE]},
+        )
+      if request.url.path == "/weight_info":
+        return httpx.Response(200, json={"weight_version": "rev1"})
+      return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+      sampler = HttpSampler(http, "pool-1", "http://router:8081", [replica_url])
+      sampler.paused[replica_url] = float("inf")
+      rec = {
+        "request_id": "req-1",
+        "revision": "rev1",
+        "model": "base",
+        "prompt_token_ids": [1, 2, 3],
+        "sampling_params": {"max_tokens": 2},
+        "include_prompt_logprobs": False,
+        "topk_sample_logprobs": 0,
+      }
+      self.assertIsNone(await sampler.generate(rec))
+
+  async def test_generate_rejects_answer_when_pause_starts_during_version_lookup(self):
+    replica_url = "http://10.0.0.1:23501"
+    sampler: HttpSampler | None = None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+      if request.url.path == "/inference/v1/generate":
+        return httpx.Response(
+          200,
+          headers={"x-openrl-upstream": "10.0.0.1:23501"},
+          json={"choices": [CHOICE]},
+        )
+      if request.url.path == "/weight_info":
+        # Simulate a concurrent load_weights() pausing the replica and loading target "rev-a" during the version lookup.
+        assert sampler is not None
+        sampler.paused[replica_url] = time.monotonic()
+        return httpx.Response(200, json={"weight_version": "rev-a"})
+      return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+      sampler = HttpSampler(http, "pool-1", "http://router:8081", [replica_url])
+      rec = {
+        "request_id": "req-race",
+        "revision": "rev-a",
+        "model": "base",
+        "prompt_token_ids": [1, 2, 3],
+        "sampling_params": {"max_tokens": 2},
+        "include_prompt_logprobs": False,
+        "topk_sample_logprobs": 0,
+      }
+      self.assertIsNone(await sampler.generate(rec))
