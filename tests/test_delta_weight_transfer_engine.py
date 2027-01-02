@@ -125,9 +125,9 @@ class FlippedModel(PackedModel):
 
 
 class WeightTransferEngineTest(unittest.TestCase):
-  def make_engine(self, model):
-    config = SimpleNamespace(parallel_config=SimpleNamespace(), model_config=SimpleNamespace())
-    return DeltaSnapshotWeightTransferEngine(None, config, torch.device("cpu"), model)
+  def make_engine(self, weights_model, **model_config_kwargs):
+    config = SimpleNamespace(parallel_config=SimpleNamespace(), model_config=SimpleNamespace(**model_config_kwargs))
+    return DeltaSnapshotWeightTransferEngine(None, config, torch.device("cpu"), weights_model)
 
   def apply(self, engine, directory):
     engine.start_weight_update()
@@ -333,6 +333,83 @@ class WeightTransferEngineTest(unittest.TestCase):
       with patch("server.delta_weight_transfer_engine.initialize_layerwise_reload") as start:
         self.apply(engine, delta_dir)
         start.assert_not_called()
+
+  def test_sparse_deltas_patch_marlin_repacked_fp8_model_via_cpu_shadow(self):
+    class MarlinPackedFp8Model(PackedModel):
+      def __init__(self):
+        super().__init__()
+        # On non-Hopper GPUs (e.g. L4), Marlin repacks FP8 weights into int32.
+        self.marlin_weight = torch.nn.Parameter(torch.zeros(4, 1, dtype=torch.int32), requires_grad=False)
+
+    with tempfile.TemporaryDirectory() as base_dir, tempfile.TemporaryDirectory() as delta_dir:
+      save_file({"q_proj.weight": torch.zeros(4, 2, dtype=torch.bfloat16)}, Path(base_dir) / "model.safetensors")
+      model = MarlinPackedFp8Model()
+      self.assertFalse(_has_fp8_weights(model))
+      self.assertTrue(_has_fp8_weights(model, SimpleNamespace(quantization="fp8_per_block")))
+      write_delta(delta_dir, base_model=base_dir, dtype="bfloat16")
+      engine = self.make_engine(model, quantization="fp8_per_block")
+      with (
+        patch("server.delta_weight_transfer_engine.initialize_layerwise_reload") as start,
+        patch("server.delta_weight_transfer_engine.finalize_layerwise_reload") as finish,
+        patch("server.delta_weight_transfer_engine.refresh_fp8_lm_head_caches") as refresh,
+        patch("server.delta_weight_transfer_engine.load_checkpoint_weight_patches") as direct_patch,
+      ):
+        self.apply(engine, delta_dir)
+        start.assert_called_once_with(model)
+        finish.assert_called_once_with(model, engine.model_config)
+        refresh.assert_called_once_with(model)
+        direct_patch.assert_not_called()
+      expected = torch.zeros(4, 2, dtype=torch.bfloat16)
+      expected.view(-1)[torch.tensor([1, 6])] = torch.tensor([7.0, 9.0], dtype=torch.bfloat16)
+      self.assertTrue(torch.equal(model.qkv[:4], expected.to(model.qkv.dtype)))
+
+  def test_full_then_sparse_preserves_full_checkpoint_baseline_for_quantized_shadow(self):
+    import os
+
+    class MarlinPackedFp8Model(PackedModel):
+      def __init__(self):
+        super().__init__()
+        self.marlin_weight = torch.nn.Parameter(torch.zeros(4, 1, dtype=torch.int32), requires_grad=False)
+
+    with tempfile.TemporaryDirectory() as base_dir, tempfile.TemporaryDirectory() as full_dir, tempfile.TemporaryDirectory() as delta_dir:
+      # Original base weights are all zeros; full checkpoint F sets them to 5s/6s.
+      save_file({"q_proj.weight": torch.zeros(4, 2, dtype=torch.bfloat16)}, Path(base_dir) / "model.safetensors")
+      full_weights = torch.full((4, 2), 5.0, dtype=torch.bfloat16)
+      full_weights[0, 1] = 6.0
+      save_file({"q_proj.weight": full_weights}, Path(full_dir) / "model.safetensors")
+      write_delta(
+        delta_dir,
+        base_model=base_dir,
+        dtype="bfloat16",
+        tensors={"0.indices": torch.tensor([0], dtype=torch.int32), "0.values": torch.tensor([7.0], dtype=torch.bfloat16)},
+      )
+
+      model = MarlinPackedFp8Model()
+      engine = self.make_engine(model, model=base_dir, quantization="fp8_per_block")
+      with (
+        patch.dict(os.environ, {"OPEN_RL_WEIGHT_SYNC_STRATEGY": "delta"}),
+        patch("server.delta_weight_transfer_engine.initialize_layerwise_reload"),
+        patch("server.delta_weight_transfer_engine.finalize_layerwise_reload"),
+        patch("server.delta_weight_transfer_engine.refresh_fp8_lm_head_caches"),
+      ):
+        self.apply(engine, full_dir)
+        self.assertIsNotNone(engine._cpu_shadow)
+        self.apply(engine, delta_dir)
+
+      expected = full_weights.clone()
+      expected.view(-1)[0] = 7.0
+      self.assertTrue(torch.equal(model.qkv[:4], expected.to(model.qkv.dtype)))
+
+      # Under weight_sync_strategy=full, full reloads must not allocate a CPU shadow.
+      full_only_engine = self.make_engine(MarlinPackedFp8Model(), model=base_dir, quantization="fp8_per_block")
+      with (
+        patch.dict(os.environ, {"OPEN_RL_WEIGHT_SYNC_STRATEGY": "full"}),
+        patch("server.delta_weight_transfer_engine.initialize_layerwise_reload"),
+        patch("server.delta_weight_transfer_engine.finalize_layerwise_reload"),
+        patch("server.delta_weight_transfer_engine.refresh_fp8_lm_head_caches"),
+      ):
+        self.apply(full_only_engine, full_dir)
+        self.assertIsNone(full_only_engine._cpu_shadow)
 
   def test_sparse_deltas_refuse_tpu_fp8_before_cpu_shadow_path(self):
     class TpuFp8Model(FlippedModel):

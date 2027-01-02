@@ -127,6 +127,23 @@ class TpuFp8SamplerOptionsTest(unittest.TestCase):
     with patch.dict(os.environ, {"OPEN_RL_SAMPLER_DTYPE": "int4"}, clear=True), self.assertRaisesRegex(ValueError, "OPEN_RL_SAMPLER_DTYPE must be"):
       sampler_precision_engine_kwargs(is_lora=False)
 
+  def test_gpu_fp8_rejects_pre_hopper_and_accepts_hopper(self) -> None:
+    for mode in ("fp8", "fp8_per_block", "fp8_per_tensor"):
+      with (
+        patch.dict(os.environ, {"OPEN_RL_SAMPLER_DTYPE": mode}, clear=True),
+        patch("server.vllm_options.on_tpu_platform", return_value=False),
+        patch("server.vllm_options.detected_cuda_capability", return_value=(8, 9)),
+        self.assertRaisesRegex(ValueError, "Hopper or newer GPUs"),
+      ):
+        sampler_precision_engine_kwargs(is_lora=False)
+      with (
+        patch.dict(os.environ, {"OPEN_RL_SAMPLER_DTYPE": mode}, clear=True),
+        patch("server.vllm_options.on_tpu_platform", return_value=False),
+        patch("server.vllm_options.detected_cuda_capability", return_value=(9, 0)),
+      ):
+        kwargs, _ = sampler_precision_engine_kwargs(is_lora=False)
+        self.assertIn("quantization", kwargs)
+
   def test_check_sampler_dtype_tpu_validation(self) -> None:
     check_sampler_dtype("full", "fp8", "tpu")
     check_sampler_dtype("full", "bfloat16", "tpu")

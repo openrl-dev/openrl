@@ -101,12 +101,14 @@ def sampler_precision_engine_kwargs(is_lora: bool) -> tuple[dict[str, Any], dict
       raise ValueError(
         f"OPEN_RL_SAMPLER_DTYPE={sampler_dtype} is GPU-only and not supported on the TPU platform; use OPEN_RL_SAMPLER_DTYPE=fp8 on TPU"
       )
+    _check_gpu_fp8_capability(sampler_dtype)
     if sampler_dtype == "fp8_per_tensor":
       return {"dtype": "bfloat16", "quantization": "fp8_per_tensor", "kv_cache_dtype": "fp8"}, {}
     return {"dtype": "bfloat16", "quantization": "fp8_per_block", "kv_cache_dtype": "auto"}, {"head_dtype": "float32"}
   if sampler_dtype == "fp8":
     if on_tpu_platform():
       return {"dtype": "bfloat16", "quantization": TPU_FP8_QUANTIZATION, "kv_cache_dtype": "auto"}, {}
+    _check_gpu_fp8_capability(sampler_dtype)
     return {"dtype": "bfloat16", "quantization": "fp8_per_block", "kv_cache_dtype": "auto"}, {"head_dtype": "float32"}
   raise ValueError(
     f"OPEN_RL_SAMPLER_DTYPE must be float32, bfloat16, fp8, fp8_per_block, or fp8_per_tensor on a sampler worker, got {sampler_dtype!r}"
@@ -229,6 +231,29 @@ def cudagraph_capture_sizes(max_num_seqs: int) -> list[int]:
   on the next captured size up.
   """
   return [2**i for i in range(max_num_seqs.bit_length())]
+
+
+def detected_cuda_capability() -> tuple[int, int] | None:
+  """CUDA compute capability ``(major, minor)`` of device 0 when running on CUDA, else None."""
+  try:
+    import torch
+
+    if torch.cuda.is_available():
+      major, minor = torch.cuda.get_device_capability(0)
+      return int(major), int(minor)
+  except Exception:
+    pass
+  return None
+
+
+def _check_gpu_fp8_capability(sampler_dtype: str) -> None:
+  """Reject GPU FP8 quantization on pre-Hopper (SM < 9.0) devices where vLLM falls back to Marlin W8A16."""
+  cap = detected_cuda_capability()
+  if cap is not None and cap < (9, 0):
+    raise ValueError(
+      f"OPEN_RL_SAMPLER_DTYPE={sampler_dtype} requires Hopper or newer GPUs (compute capability >= 9.0, got SM {cap[0]}.{cap[1]}); "
+      "pre-Hopper GPUs fall back to Marlin W8A16 FP8 which degrades performance and breaks layerwise weight reload. Use bfloat16 instead."
+    )
 
 
 def detected_device_memory_bytes() -> int:
