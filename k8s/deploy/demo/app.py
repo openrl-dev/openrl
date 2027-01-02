@@ -13,6 +13,7 @@ Routes
 """
 
 import asyncio
+import itertools
 import json
 import os
 import re
@@ -46,21 +47,37 @@ APP_LABEL = "openrl-demo"
 RUN_LABEL = "openrl.io/demo-run"
 HERE = Path(__file__).parent
 
+# Every client Job runs recipes.math_rl.train_cli on GSM8K with these settings;
+# the Sweep tab shows RECIPE under the spec, so what it says is what the Jobs run.
+GROUP_SIZE, GROUPS_PER_BATCH, MAX_TOKENS, TEMPERATURE = 8, 8, 512, 1.0
+LEARNING_RATE = {"lora": "1e-4", "fft": "1e-5"}
+RECIPE = {
+  "dataset": "GSM8K",
+  "group_size": GROUP_SIZE,
+  "groups_per_batch": GROUPS_PER_BATCH,
+  "max_tokens": MAX_TOKENS,
+  "temperature": TEMPERATURE,
+  "learning_rate": LEARNING_RATE,
+  "lora_rank": 32,  # tinker_cookbook math_rl CLIConfig default
+  "loss": "importance sampling",  # OpenRLCLIConfig default, with kl_penalty_coef 0
+}
+
 PRESETS = {
-  "keynote-20": {
-    "steps": 4,
+  # The demo's sweep, tuned on open-rl-dra-use5 (one 8 x H100 node) for a 3-minute demo, 2026-11-07:
+  # - Eight full fine-tuning jobs are sixteen workers, which binpack with four seats per GPU (the scheduler's
+  #   OPEN_RL_MAX_SEATS_PER_CLAIM) fits on exactly four GPUs, leaving four for the two LoRA runtimes.
+  # - Mostly Qwen: a Qwen full fine-tuning job takes its first step in about two minutes at four workers per GPU and
+  #   steps every ~40 s, so its bars move within the demo; Gemma's take ~2.5-3.5 minutes for a first step whatever the
+  #   sharing, and slow the Qwen jobs on their GPU. Two Gemma jobs keep the mix on screen.
+  # - Steps are set so every group finishes at about the same time (~8.5 minutes): workers never move, so a group that
+  #   finishes early leaves its GPUs idle until the end.
+  "mixed-18": {
+    "steps": 8,
     "jobs": [
-      {"kind": "lora", "model": "google/gemma-4-e2b", "count": 5, "steps": 8},
-      {"kind": "lora", "model": "Qwen/Qwen3-0.6B", "count": 5, "steps": 8},
-      {"kind": "fft", "model": "google/gemma-4-e2b", "count": 5, "steps": 4},
-      {"kind": "fft", "model": "Qwen/Qwen3-0.6B", "count": 5, "steps": 4},
-    ],
-  },
-  "qwen-8": {
-    "steps": 5,
-    "jobs": [
-      {"kind": "lora", "model": "Qwen/Qwen3-0.6B", "count": 4, "steps": 5},
-      {"kind": "fft", "model": "Qwen/Qwen3-0.6B", "count": 4, "steps": 5},
+      {"kind": "lora", "model": "google/gemma-4-e2b", "count": 5, "steps": 9},
+      {"kind": "lora", "model": "Qwen/Qwen3-0.6B", "count": 5, "steps": 20},
+      {"kind": "fft", "model": "google/gemma-4-e2b", "count": 2, "steps": 8},
+      {"kind": "fft", "model": "Qwen/Qwen3-0.6B", "count": 6, "steps": 12},
     ],
   },
   "smoke-2": {"steps": 2, "jobs": [{"kind": "fft", "model": "Qwen/Qwen3-0.6B", "count": 2, "steps": 2}]},
@@ -113,11 +130,11 @@ def job_manifest(run: str, job: str, kind: str, model: str, steps: int, seed: in
                 f"base_url={API_SERVER}",
                 # one directory per job under RUNS_ROOT; the Metrics tab reads the job's metrics.jsonl from it
                 f"log_path={RUNS_ROOT}/{job}",
-                "group_size=8",
-                "groups_per_batch=8",
-                "max_tokens=512",
-                f"learning_rate={'1e-4' if kind == 'lora' else '1e-5'}",
-                "temperature=1.0",
+                f"group_size={GROUP_SIZE}",
+                f"groups_per_batch={GROUPS_PER_BATCH}",
+                f"max_tokens={MAX_TOKENS}",
+                f"learning_rate={LEARNING_RATE[kind]}",
+                f"temperature={TEMPERATURE}",
                 "eval_every=0",
                 "save_every=0",
                 f"seed={seed}",
@@ -326,7 +343,7 @@ async def metrics(jobs: str):
 
 @app.get("/api/sweep/presets")
 async def presets():
-  return {"presets": PRESETS, "namespace": NAMESPACE, "cluster": CLUSTER_NAME}
+  return {"presets": PRESETS, "recipe": RECIPE, "namespace": NAMESPACE, "cluster": CLUSTER_NAME}
 
 
 @app.get("/api/sweep/jobs")
@@ -336,27 +353,39 @@ async def jobs():
 
 @app.post("/api/sweep/start")
 async def start(body: dict):
-  run = re.sub(r"[^a-z0-9-]", "-", str(body.get("run") or time.strftime("demo-%H%M%S")).lower())[:30].strip("-")
+  run = re.sub(r"[^a-z0-9-]", "-", str(body.get("run") or time.strftime("sweep-%H%M%S")).lower())[:30].strip("-")
   specs = body.get("jobs") or []
   if not specs:
     raise HTTPException(400, "no jobs")
   existing = {j.metadata.name for j in batch.list_namespaced_job(NAMESPACE, label_selector=f"app={APP_LABEL}").items}
-  created, skipped, n = [], [], 0
+  rows = []
   for spec in specs:
     kind, model = spec.get("kind", "fft"), spec.get("model", "Qwen/Qwen3-0.6B")
     if kind not in ("lora", "fft"):
       raise HTTPException(400, f"kind must be lora or fft, not {kind!r}")
     steps, count, seed0 = int(spec.get("steps") or body.get("steps") or 3), int(spec.get("count") or 1), int(spec.get("seed") or 1)
-    for i in range(count):
-      n += 1
-      name = f"{run}-{n:02d}-{kind}-{slug(model)}"[:63].rstrip("-")
-      if name in existing:
-        skipped.append(name)  # a Job by this name already exists: the page names them so a reused run is not silent
-        continue
-      manifest = job_manifest(run, name, kind, model, steps, seed0 + i)
-      await asyncio.to_thread(batch.create_namespaced_job, NAMESPACE, manifest)
-      created.append({"name": name, "kind": kind, "model": model, "steps": steps, "seed": seed0 + i})
-      await asyncio.sleep(0.3)  # one every third of a second, so the submit log reads as a stream
+    rows += [(kind, model, steps, seed0 + i) for i in range(count)]
+  # LoRA jobs first, in spec order: the first job on a base model starts its shared runtime, so both runtimes get their
+  # GPUs before full fine-tuning fills the rest. Then the full fine-tuning jobs alternating between models (one of each
+  # in turn), so binpack, which fills one GPU before the next in arrival order, mixes models on every GPU instead of
+  # stacking one model's slow-starting workers together. A random shuffle still clumped: three Gemma jobs in a row put
+  # five Gemma workers on one GPU. Jobs are numbered in the order they are submitted.
+  by_model = {}
+  for r in rows:
+    if r[0] == "fft":
+      by_model.setdefault(r[1], []).append(r)
+  fft = [r for group in itertools.zip_longest(*by_model.values()) for r in group if r]
+  ordered = [r for r in rows if r[0] == "lora"] + fft
+  created, skipped = [], []
+  for n, (kind, model, steps, seed) in enumerate(ordered, 1):
+    name = f"{run}-{n:02d}-{kind}-{slug(model)}"[:63].rstrip("-")
+    if name in existing:
+      skipped.append(name)  # a Job by this name already exists: the page names them so a reused run is not silent
+      continue
+    manifest = job_manifest(run, name, kind, model, steps, seed)
+    await asyncio.to_thread(batch.create_namespaced_job, NAMESPACE, manifest)
+    created.append({"name": name, "kind": kind, "model": model, "steps": steps, "seed": seed})
+    await asyncio.sleep(0.3)  # one every third of a second, so the submit log reads as a stream
   return {"run": run, "created": created, "skipped": skipped}
 
 
